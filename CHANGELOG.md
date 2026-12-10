@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.3.11
+
+- **HUD Layer (experimental, needs a headset check).** On runtimes that keep the HUD apart from
+  the picture, the mod now takes the two layers before they are blended: your eyes get the 3D
+  picture without any HUD, and the HUD (minimap, help text, money, subtitles, menus, fades) floats
+  in front of you as one see-through layer, with only the HUD's own pixels visible. HUD Size sets
+  its width and HUD Placement (Follow Head / Fixed Ahead) where it stays. Measured on Darner: the
+  captured layers blend back into the game's picture exactly. Not yet seen in a headset, so please
+  tell us how it looks.
+- New menu row **HUD Layer**: **Auto** (default) uses the HUD layer when the runtime has one;
+  **Off** keeps the 0.3.10 behaviour. If no HUD layer shows up for 60 frames (other runtimes:
+  LarpCity, VIctory and ReVIctory have not been measured yet), the mod keeps the picture as before
+  and the HUD Panels (Peek / Always / Off) work as in 0.3.10. The mod only touches a frame when
+  the runtime's whole end-of-frame pattern matches what was measured on Darner, ten frames in a
+  row; anything else is left exactly as it was. The mod log says which path is active.
+- **Diagnose**, for runtimes we could not measure: off by default, runs only when you pick it in
+  the HUD Layer row (or set `vr.hud_layer = diagnose` in the mod's settings). For a few seconds it
+  writes how the runtime draws the end of its frame (texture sizes, formats, the order of the
+  GPU state changes, draw counts) to the mod log, then goes back to Auto. Diagnose writes a text
+  log only; no screenshots or images are ever taken or uploaded. You decide whether to send the
+  log.
+- Cost: two GPU copies per frame (the two layers), recorded in the runtime's own command list,
+  plus the HUD copy next to the eye copies. No extra waits.
+- Thanks to bobinson for testing in a headset and for the feedback on the diagnose.
+
 ## v0.3.10
 
 - **The HUD panels no longer cover your view.** In 0.3.9 the four HUD panels were always on, even

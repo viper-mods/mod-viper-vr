@@ -32,6 +32,7 @@
 
 extern crate alloc;
 
+mod hud_planes;
 mod native_fp;
 mod opentrack;
 mod openxr;
@@ -69,7 +70,7 @@ viper::register!(register);
 
 // --- Constants & bounds ----------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.3.9";
+const MOD_VERSION: &str = "0.3.11";
 
 static VR_SHARP_XML: &[u8] = include_bytes!("vr_sharp.xml");
 const VR_SHARP_MODIFIER_NAME: &str = "viper_vr_sharp";
@@ -161,6 +162,9 @@ const K_OPEN_SEAT_TRIM: &str = "vr.open_seat_trim";
 const K_HUD_MODE: &str = "vr.hud_mode";
 const K_HUD_SIZE: &str = "vr.hud_size";
 const K_HUD_PLACEMENT: &str = "vr.hud_placement";
+/// HUD layer (0.3.11+): `auto` or `off`. `diagnose` runs the (text-only) diagnose once at start
+/// and is saved back as `auto`.
+const K_HUD_LAYER: &str = "vr.hud_layer";
 
 // --- Configuration ---------------------------------------------------------------------------------
 
@@ -524,6 +528,59 @@ impl HudMode {
     }
 }
 
+/// The HUD layer: the runtime's own HUD plane shown as a see-through layer, with HUD-free eyes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum HudLayer {
+    /// Use the HUD plane when the runtime has one (measured: Darner), else the HUD Panels.
+    #[default]
+    Auto,
+    /// Never (the 0.3.10 behaviour: HUD in the picture, HUD Panels on request).
+    Off,
+}
+
+impl HudLayer {
+    fn as_str(self) -> &'static str {
+        match self {
+            HudLayer::Auto => "auto",
+            HudLayer::Off => "off",
+        }
+    }
+
+    /// The saved value: `(layer, run the diagnose now)`.
+    fn parse(s: &str) -> Option<(Self, bool)> {
+        match s.trim() {
+            "auto" => Some((HudLayer::Auto, false)),
+            "off" => Some((HudLayer::Off, false)),
+            "diagnose" => Some((HudLayer::Auto, true)),
+            _ => None,
+        }
+    }
+}
+
+/// The HUD Layer row cycles Auto -> Off -> Diagnose -> Auto. Diagnose is not a saved mode: it
+/// runs once (a few seconds, text log only) and the row goes back to Auto.
+fn hud_layer_row_next(layer: HudLayer, diagnosing: bool) -> (HudLayer, bool) {
+    match (layer, diagnosing) {
+        (_, true) => (HudLayer::Auto, false),
+        (HudLayer::Auto, false) => (HudLayer::Off, false),
+        (HudLayer::Off, false) => (HudLayer::Auto, true),
+    }
+}
+
+fn hud_layer_label(layer: HudLayer, diagnosing: bool, status: vr_d3d12::HudLayerStatus) -> &'static str {
+    use vr_d3d12::HudLayerStatus as S;
+    if diagnosing {
+        return "Diagnose (running)";
+    }
+    match (layer, status) {
+        (HudLayer::Off, _) => "Off",
+        (HudLayer::Auto, S::Active) => "Auto (active)",
+        (HudLayer::Auto, S::NotFound) => "Auto (not found: Panels)",
+        (HudLayer::Auto, S::Looking) => "Auto (looking)",
+        (HudLayer::Auto, S::Idle) => "Auto",
+    }
+}
+
 /// How long (ms) the HUD panels stay up after a peek.
 const HUD_PEEK_MS: u64 = 6_000;
 
@@ -680,6 +737,8 @@ struct VrConfig {
     hud_mode: HudMode,
     hud_size: HudSize,
     hud_placement: HudPlacement,
+    /// HUD layer (the runtime's own HUD plane, see-through, HUD-free eyes).
+    hud_layer: HudLayer,
 }
 
 impl Default for VrConfig {
@@ -714,6 +773,7 @@ impl Default for VrConfig {
             hud_mode: HudMode::Peek,
             hud_size: HudSize::Medium,
             hud_placement: HudPlacement::FollowHead,
+            hud_layer: HudLayer::Auto,
         }
     }
 }
@@ -874,6 +934,14 @@ impl VrConfig {
         if let Some(v) = store.get(K_HUD_PLACEMENT).as_deref().and_then(HudPlacement::parse) {
             self.hud_placement = v;
         }
+        if let Some((v, diagnose)) = store.get(K_HUD_LAYER).as_deref().and_then(HudLayer::parse) {
+            self.hud_layer = v;
+            if diagnose {
+                // Run once, then it is Auto again (saved now so it does not run every start).
+                let _ = store.set(K_HUD_LAYER, v.as_str());
+                vr_d3d12::start_hud_diagnose();
+            }
+        }
         *self = self.clamped();
     }
 
@@ -919,6 +987,7 @@ impl VrConfig {
         let _ = store.set(K_HUD_MODE, self.hud_mode.as_str());
         let _ = store.set(K_HUD_SIZE, self.hud_size.as_str());
         let _ = store.set(K_HUD_PLACEMENT, self.hud_placement.as_str());
+        let _ = store.set(K_HUD_LAYER, self.hud_layer.as_str());
     }
 
     /// Half-IPD in metres scaled by `depth_scale` (for AER left/right eye offset).
@@ -1027,7 +1096,7 @@ type Shared = Rc<RefCell<VrState>>;
 #[cfg_attr(test, allow(dead_code))]
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "VIper VR v0.3.10: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
+        "VIper VR v0.3.11: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
     );
 
     let shared: Shared = Rc::new(RefCell::new(VrState::default()));
@@ -1649,6 +1718,7 @@ const CTRL_HUD_SPECIAL: controls::Control = controls::Control::named("INPUT_HUD_
 fn sync_screen_view(shared: &Shared) {
     let st = shared.borrow();
     let cfg = st.config;
+    vr_d3d12::set_hud_layer(cfg.hud_layer == HudLayer::Auto);
     vr_d3d12::set_screen_view(screen_view_wanted(&st), cfg.screen_size.hfov_deg());
     vr_d3d12::set_hud_view(
         hud_view_wanted(&st),
@@ -2468,12 +2538,19 @@ impl VrMenu {
             Row::action("Bike Eye Height")
                 .detail(format!("{:+.2} m", cfg.open_seat_trim))
                 .description("Fine-tune the rider eye height for Head Camera on Bikes (-0.10 to +0.10 m)."),
+            Row::action("HUD Layer")
+                .detail(hud_layer_label(
+                    cfg.hud_layer,
+                    vr_d3d12::hud_diagnose_running(),
+                    vr_d3d12::hud_layer_status(),
+                ))
+                .description("Experimental. Auto: when the runtime keeps the HUD apart from the picture (Darner does), your eyes get the picture without HUD and the HUD floats in front of you, see-through, sized and placed by HUD Size and HUD Placement. Other runtimes keep the HUD Panels. Off: the 0.3.10 behaviour. Diagnose: for a few seconds, writes how this runtime draws its HUD (texture sizes, formats, barrier order) to the mod log as text, then goes back to Auto. No screenshots or images are ever taken or uploaded; you choose whether to send the log."),
             Row::action("HUD Panels")
                 .detail(cfg.hud_mode.label())
-                .description("Copies of the HUD corners (minimap, help text, money/weapon, subtitles) as panels inside your view. Peek: for a few seconds after you press the game's show-HUD button (D-pad Down) or the 'hud_peek' key. Always: all the time (they cover part of the view). Off: never."),
+                .description("Copies of the HUD corners (minimap, help text, money/weapon, subtitles) as panels inside your view, used when the HUD Layer is Off or not found. Peek: for a few seconds after you press the game's show-HUD button (D-pad Down) or the 'hud_peek' key. Always: all the time (they cover part of the view). Off: never."),
             Row::action("HUD Size")
                 .detail(cfg.hud_size.label())
-                .description("How far the HUD panels sit from the centre of your view: Small 45°, Medium 55°, Large 65° wide. Larger is easier to read, smaller is easier to see without moving your eyes."),
+                .description("How wide the HUD layer is, or how far the HUD panels sit from the centre of your view: Small 45°, Medium 55°, Large 65° wide. Larger is easier to read, smaller is easier to see without moving your eyes."),
             Row::action("HUD Placement")
                 .detail(cfg.hud_placement.label())
                 .description("Follow Head keeps the HUD in the same place in your view. Fixed Ahead leaves it straight ahead (Recenter moves it to where you look)."),
@@ -2866,17 +2943,29 @@ impl MenuHandler for VrMenu {
                 }
                 26 => self.update_config(g, menu, |c| c.open_seat_trim = c.next_open_seat_trim()),
                 27 => {
+                    let (layer, diagnose) =
+                        hud_layer_row_next(self.shared.borrow().config.hud_layer, vr_d3d12::hud_diagnose_running());
+                    if vr_d3d12::hud_diagnose_running() {
+                        vr_d3d12::stop_hud_diagnose();
+                    }
+                    self.update_config(g, menu, |c| c.hud_layer = layer);
+                    sync_screen_view(&self.shared);
+                    if diagnose && !vr_d3d12::start_hud_diagnose() {
+                        viper::log!("viper-vr: HUD Layer Diagnose could not start (no D3D12 hooks)");
+                    }
+                }
+                28 => {
                     self.update_config(g, menu, |c| c.hud_mode = c.hud_mode.next());
                     if self.shared.borrow().config.hud_mode == HudMode::Peek {
                         start_hud_peek(&self.shared);
                     }
                     sync_screen_view(&self.shared);
                 }
-                28 => {
+                29 => {
                     self.update_config(g, menu, |c| c.hud_size = c.hud_size.next());
                     sync_screen_view(&self.shared);
                 }
-                29 => {
+                30 => {
                     self.update_config(g, menu, |c| c.hud_placement = c.hud_placement.next());
                     sync_screen_view(&self.shared);
                 }
@@ -3322,6 +3411,18 @@ mod tests {
     fn hud_panels_show_only_while_peeking_unless_always() {
         // No peek yet: nothing in Peek mode, Always shows, Off never.
         assert!(!hud_panels_shown(HudMode::Peek, 10_000, 0));
+        // HUD Layer: Auto by default; the row cycles Auto -> Off -> Diagnose -> Auto, and a
+        // running diagnose always goes back to Auto.
+        assert_eq!(VrConfig::default().hud_layer, HudLayer::Auto);
+        assert_eq!(hud_layer_row_next(HudLayer::Auto, false), (HudLayer::Off, false));
+        assert_eq!(hud_layer_row_next(HudLayer::Off, false), (HudLayer::Auto, true));
+        assert_eq!(hud_layer_row_next(HudLayer::Auto, true), (HudLayer::Auto, false));
+        assert_eq!(HudLayer::parse("auto"), Some((HudLayer::Auto, false)));
+        assert_eq!(HudLayer::parse(" off "), Some((HudLayer::Off, false)));
+        assert_eq!(HudLayer::parse("diagnose"), Some((HudLayer::Auto, true)));
+        assert_eq!(HudLayer::parse("diagnose_images"), None, "no picture option");
+        assert_eq!(HudLayer::parse(HudLayer::Off.as_str()), Some((HudLayer::Off, false)));
+        assert_eq!(HudLayer::parse("on"), None);
         assert!(hud_panels_shown(HudMode::Always, 10_000, 0));
         assert!(!hud_panels_shown(HudMode::Off, 10_000, u64::MAX));
         // A peek at t = 10 s lasts HUD_PEEK_MS.
@@ -4466,7 +4567,7 @@ mod tests {
             shared: Rc::new(RefCell::new(VrState::default())),
         };
         let main = menu.main_page(0);
-        assert_eq!(main.rows.len(), 30);
+        assert_eq!(main.rows.len(), 31);
 
         // Invert Pitch / Invert Yaw default OFF and flip only their own axis.
         assert!(!def.invert_pitch && !def.invert_yaw);

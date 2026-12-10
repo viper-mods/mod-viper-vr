@@ -752,6 +752,30 @@ pub const HUD_SIZE_LARGE_DEG: f32 = 65.0;
 /// Distance (metres) from the eyes to the HUD panels.
 pub const HUD_DISTANCE_M: f32 = 1.5;
 
+/// `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`: blend the layer with its alpha. The HUD
+/// plane is premultiplied, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` stays off.
+pub const XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT: u64 = 0x0000_0002;
+
+/// Size (m) of the HUD layer quad at `HUD_DISTANCE_M`: `hud_hfov_deg` wide (the HUD Size
+/// setting), the HUD plane's aspect.
+pub fn hud_layer_quad_size(hud_hfov_deg: f32, plane_w: u32, plane_h: u32) -> (f32, f32) {
+    let h = if hud_hfov_deg.is_finite() { hud_hfov_deg.clamp(30.0, 90.0) } else { HUD_SIZE_MEDIUM_DEG };
+    screen_quad_size(HUD_DISTANCE_M, h, plane_w as f32 / plane_h.max(1) as f32)
+}
+
+/// What the HUD layer (the runtime's own HUD plane on its own layer) is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudLayerStatus {
+    /// Off, or VR is not running.
+    Idle,
+    /// Armed, no HUD plane yet.
+    Looking,
+    /// The eyes get the HUD-free scene and the HUD is its own layer.
+    Active,
+    /// No HUD plane on this runtime: the backbuffer path (HUD Panels) is used.
+    NotFound,
+}
+
 /// A part of the game picture that holds HUD, as fractions of the picture (`0..1`, top-left
 /// origin).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1037,6 +1061,8 @@ mod imp {
         XR_TYPE_VIEW_LOCATE_INFO, XR_TYPE_VIEW_STATE,
     };
     use viper_rt::win32::{self, Handle, Hwnd, PAGE_READWRITE};
+
+    use crate::hud_planes::{self, PathEvent, PathTracker, PlaneDesc, ScanState, TexDesc, Transition};
 
     // --- COM GUIDs ---
 
@@ -1407,8 +1433,10 @@ mod imp {
     }
 
     unsafe fn cmd_list_resource_barriers(list: *mut c_void, barriers: &[D3D12ResourceBarrier]) {
+        // The mod's own lists skip its ResourceBarrier hook.
+        let orig = ORIG_RESOURCE_BARRIER.load(Ordering::Acquire);
         let f: unsafe extern "system" fn(*mut c_void, u32, *const D3D12ResourceBarrier) =
-            core::mem::transmute(vtable_fn(list, 26));
+            core::mem::transmute(if orig != 0 { orig as *const c_void } else { vtable_fn(list, 26) });
         f(list, barriers.len() as u32, barriers.as_ptr());
     }
 
@@ -1760,6 +1788,12 @@ mod imp {
         command_lists: *const *mut c_void,
     ) {
         let _guard = HookGuard::enter();
+        if HUD_ARMED.load(Ordering::Relaxed) {
+            note_composite_submit(queue, num_command_lists, command_lists);
+        }
+        if DIAG_ON.load(Ordering::Relaxed) && !queue.is_null() {
+            diag_exec(queue, num_command_lists, command_lists);
+        }
         let orig_addr = ORIG_EXECUTE_COMMAND_LISTS.load(Ordering::Acquire);
         if orig_addr != 0 {
             let orig: ExecuteCommandListsFn = core::mem::transmute(orig_addr);
@@ -1817,6 +1851,9 @@ mod imp {
         if IN_PRESENT.swap(true, Ordering::AcqRel) {
             return;
         }
+
+        // HUD layer: arm/disarm the plane capture and decide this frame's path (cheap when off).
+        plane_capture_present(swapchain);
 
         let enabled = NATIVE_VR_ENABLED.load(Ordering::Acquire);
         if !enabled {
@@ -1935,6 +1972,922 @@ mod imp {
         }
     }
 
+    // --- HUD layer: the runtime's present planes (see hud_planes.rs) ---
+    //
+    // The ResourceBarrier hook runs on the game's recording threads; everything here is atomics
+    // plus one tiny spinlock taken only for barriers that pass the prefilter. The Present side
+    // (`plane_capture_present`) owns the mod's plane textures and runs under IN_PRESENT.
+
+    type ResourceBarrierFn = unsafe extern "system" fn(*mut c_void, u32, *const D3D12ResourceBarrier);
+
+    static ORIG_RESOURCE_BARRIER: AtomicUsize = AtomicUsize::new(0);
+    static BARRIER_SLOT_ADDR: AtomicUsize = AtomicUsize::new(0);
+    /// Menu: HUD Layer Auto (true) or Off.
+    static HUD_LAYER_AUTO: AtomicBool = AtomicBool::new(true);
+    /// The barrier hook looks for the composite only while this is set (fast path otherwise).
+    static HUD_ARMED: AtomicBool = AtomicBool::new(false);
+    /// The game swapchain's buffers (addresses only, for comparison).
+    static BB_ADDRS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+    static SCAN_LOCK: AtomicBool = AtomicBool::new(false);
+    static SCAN: SyncCell<ScanState> =
+        SyncCell(UnsafeCell::new(ScanState { list: 0, bb_left_rt: false, next_plane: 0 }));
+    /// Mirror of `SCAN.list` for the lock-free prefilter.
+    static SCAN_LIST: AtomicUsize = AtomicUsize::new(0);
+    /// Last seen plane descriptions (packed `PlaneDesc`), written by the hook.
+    static PLANE_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// The mod's copies of the planes and their exact descriptions (packed).
+    static CAP_TEX: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    static CAP_TEX_DESC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Bit i: plane i was found in a composite recorded since the last Present; bit 2: a whole
+    /// composite signature was confirmed.
+    static SEEN_BITS: AtomicU32 = AtomicU32::new(0);
+    /// Bit i: plane i was copied in a list recorded since the last Present.
+    static CAP_BITS: AtomicU32 = AtomicU32::new(0);
+    /// The list holding this frame's copies, and whether it has been submitted since.
+    static CAP_LIST: AtomicUsize = AtomicUsize::new(0);
+    static CAP_SUBMITTED: AtomicBool = AtomicBool::new(false);
+    /// The queue the composite list ran on.
+    static COMPOSITE_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    /// 0 off, 1 looking, 2 active (plane capture), 3 not found (backbuffer path).
+    static HUD_LAYER_STATE: AtomicU32 = AtomicU32::new(0);
+
+    const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
+
+    #[derive(Clone, Copy)]
+    struct FramePlanes {
+        scene: *mut c_void,
+        scene_desc: PlaneDesc,
+        hud: *mut c_void,
+        hud_desc: PlaneDesc,
+    }
+
+    struct PlaneCapture {
+        device: *mut c_void,
+        tex: [*mut c_void; 2],
+        desc: [PlaneDesc; 2],
+        /// Retired textures and the frame they were retired on (released 60 frames later).
+        graveyard: [(*mut c_void, u64); 4],
+        tracker: PathTracker,
+        /// Frames in a row with a complete, valid plane pair (textures only after 10).
+        stable_frames: u32,
+        frame: u64,
+        armed_frames: u64,
+        last_swapchain: usize,
+        last_bb_refresh: u64,
+        bb_size: (u32, u32),
+        last_create_frame: u64,
+        create_failures: u32,
+        logged_not_found: bool,
+        logged_queue: bool,
+        frame_planes: Option<FramePlanes>,
+    }
+
+    static PLANE_CAPTURE: SyncCell<PlaneCapture> = SyncCell(UnsafeCell::new(PlaneCapture {
+        device: core::ptr::null_mut(),
+        tex: [core::ptr::null_mut(); 2],
+        desc: [PlaneDesc { format: 0, width: 0, height: 0 }; 2],
+        graveyard: [(core::ptr::null_mut(), 0); 4],
+        tracker: PathTracker::new(),
+        stable_frames: 0,
+        frame: 0,
+        armed_frames: 0,
+        last_swapchain: 0,
+        last_bb_refresh: 0,
+        bb_size: (0, 0),
+        last_create_frame: 0,
+        create_failures: 0,
+        logged_not_found: false,
+        logged_queue: false,
+        frame_planes: None,
+    }));
+
+    #[inline]
+    fn is_backbuffer(res: usize) -> bool {
+        res != 0 && BB_ADDRS.iter().any(|a| a.load(Ordering::Relaxed) == res)
+    }
+
+    #[inline]
+    fn transition_of(b: &D3D12ResourceBarrier) -> Option<Transition> {
+        if b.type_ != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            return None;
+        }
+        Some(Transition {
+            resource: b.transition.resource as usize,
+            subresource: b.transition.subresource,
+            before: b.transition.state_before,
+            after: b.transition.state_after,
+        })
+    }
+
+    unsafe fn tex_desc_of(res: usize) -> TexDesc {
+        let d = resource_get_desc(res as *mut c_void);
+        TexDesc {
+            dimension: d.dimension,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_desc.count,
+        }
+    }
+
+    fn full_box(w: u32, h: u32) -> D3D12Box {
+        D3D12Box { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }
+    }
+
+    fn sub0(res: *mut c_void) -> D3D12TextureCopyLocation {
+        D3D12TextureCopyLocation {
+            resource: res,
+            type_: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            _pad0: 0,
+            subresource_index: 0,
+            _union_pad: [0; 7],
+        }
+    }
+
+    fn transition(res: *mut c_void, sub: u32, before: u32, after: u32) -> D3D12ResourceBarrier {
+        D3D12ResourceBarrier {
+            type_: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: 0,
+            transition: D3D12ResourceTransitionBarrier {
+                resource: res,
+                subresource: sub,
+                state_before: before,
+                state_after: after,
+            },
+        }
+    }
+
+    /// Looks at one barrier batch of a game list; in the composite list, copies the planes into
+    /// the mod's textures (recorded into that same list, before the batch is forwarded).
+    unsafe fn hud_scan_barriers(
+        list: *mut c_void,
+        n: u32,
+        barriers: *const D3D12ResourceBarrier,
+        orig: ResourceBarrierFn,
+    ) {
+        let batch = core::slice::from_raw_parts(barriers, n as usize);
+        let scan_list = SCAN_LIST.load(Ordering::Relaxed);
+        if !hud_planes::batch_relevant(list as usize, scan_list, batch.iter().filter_map(transition_of), is_backbuffer) {
+            return;
+        }
+        // Transition barriers only, with their batch positions (batches here are tiny).
+        let mut trans = [Transition { resource: 0, subresource: 0, before: 0, after: 0 }; 16];
+        let mut pos = [0usize; 16];
+        let mut k = 0usize;
+        for (i, b) in batch.iter().enumerate() {
+            if let Some(t) = transition_of(b) {
+                if k == trans.len() {
+                    return; // unusually large batch: leave it alone
+                }
+                trans[k] = t;
+                pos[k] = i;
+                k += 1;
+            }
+        }
+        let found = with_spinlock(&SCAN_LOCK, || {
+            let st = &mut *SCAN.0.get();
+            let r = hud_planes::scan_batch(st, list as usize, &trans[..k], is_backbuffer, |res| {
+                hud_planes::plane_desc(&tex_desc_of(res))
+            });
+            SCAN_LIST.store(st.list, Ordering::Relaxed);
+            r
+        });
+        let copy: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12TextureCopyLocation,
+            u32,
+            u32,
+            u32,
+            *const D3D12TextureCopyLocation,
+            *const D3D12Box,
+        ) = core::mem::transmute(vtable_fn(list, 16));
+        if found.confirmed {
+            SEEN_BITS.fetch_or(4, Ordering::AcqRel);
+        }
+        for p in found.planes.iter().flatten() {
+            let i = p.plane as usize;
+            let packed = p.desc.pack();
+            PLANE_SEEN[i].store(packed, Ordering::Relaxed);
+            SEEN_BITS.fetch_or(1 << i, Ordering::AcqRel);
+            let tex = CAP_TEX[i].load(Ordering::Acquire);
+            if tex == 0 || CAP_TEX_DESC[i].load(Ordering::Acquire) != packed {
+                continue; // no matching texture yet: never touch the game's barriers
+            }
+            let src = p.resource as *mut c_void;
+            let tex = tex as *mut c_void;
+            let g = batch[pos[p.batch_index]].transition;
+            let pre = [
+                transition(src, g.subresource, g.state_before, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ];
+            let post = [
+                transition(src, g.subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, g.state_before),
+                transition(tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ];
+            orig(list, 2, pre.as_ptr());
+            copy(list, &sub0(tex), 0, 0, 0, &sub0(src), &full_box(p.desc.width, p.desc.height));
+            orig(list, 2, post.as_ptr());
+            CAP_LIST.store(list as usize, Ordering::Relaxed);
+            CAP_BITS.fetch_or(1 << i, Ordering::AcqRel);
+        }
+    }
+
+    unsafe extern "system" fn hook_resource_barrier(
+        list: *mut c_void,
+        n: u32,
+        barriers: *const D3D12ResourceBarrier,
+    ) {
+        let _guard = HookGuard::enter();
+        let orig_addr = ORIG_RESOURCE_BARRIER.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return;
+        }
+        let orig: ResourceBarrierFn = core::mem::transmute(orig_addr);
+        if !barriers.is_null() && n > 0 && n <= 64 && !list.is_null() {
+            if DIAG_ON.load(Ordering::Relaxed) {
+                diag_barriers(list, core::slice::from_raw_parts(barriers, n as usize));
+            }
+            if HUD_ARMED.load(Ordering::Relaxed) {
+                hud_scan_barriers(list, n, barriers, orig);
+            }
+        }
+        orig(list, n, barriers)
+    }
+
+    /// ExecuteCommandLists side: note the queue the list with this frame's copies runs on.
+    #[inline]
+    unsafe fn note_composite_submit(queue: *mut c_void, n: u32, lists: *const *mut c_void) {
+        let cl = CAP_LIST.load(Ordering::Relaxed);
+        if cl == 0 || lists.is_null() || n > 256 {
+            return;
+        }
+        for i in 0..n as usize {
+            if *lists.add(i) as usize == cl {
+                COMPOSITE_QUEUE.store(queue as usize, Ordering::Release);
+                CAP_SUBMITTED.store(true, Ordering::Release);
+                CAP_LIST.store(0, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    unsafe fn device_create_texture(dev: *mut c_void, d: PlaneDesc) -> Option<*mut c_void> {
+        #[repr(C)]
+        struct HeapProps {
+            ty: u32,
+            cpu: u32,
+            pool: u32,
+            creation: u32,
+            visible: u32,
+        }
+        let hp = HeapProps { ty: 1, cpu: 0, pool: 0, creation: 1, visible: 1 };
+        let rd = D3D12ResourceDesc {
+            dimension: hud_planes::RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: d.width as u64,
+            height: d.height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: d.format,
+            sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
+            layout: 0,
+            flags: 0,
+        };
+        create_committed(dev, &hp as *const HeapProps as *const c_void, &rd, D3D12_RESOURCE_STATE_COMMON)
+    }
+
+    unsafe fn create_committed(
+        dev: *mut c_void,
+        heap: *const c_void,
+        desc: &D3D12ResourceDesc,
+        state: u32,
+    ) -> Option<*mut c_void> {
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            *const D3D12ResourceDesc,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32 = core::mem::transmute(vtable_fn(dev, 27));
+        let mut out: *mut c_void = core::ptr::null_mut();
+        let hr = f(dev, heap, 0, desc, state, core::ptr::null(), &IID_ID3D12_RESOURCE, &mut out);
+        if hr >= 0 && !out.is_null() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn refresh_backbuffers(pc: &mut PlaneCapture, swapchain: *mut c_void) {
+        let count = swapchain_get_desc1(swapchain).map(|d| d.buffer_count).unwrap_or(2).clamp(1, 8);
+        for (i, slot) in BB_ADDRS.iter().enumerate() {
+            let mut addr = 0usize;
+            if (i as u32) < count {
+                if let Some(b) = swapchain_get_buffer(swapchain, i as u32) {
+                    addr = b as usize;
+                    if i == 0 {
+                        let d = resource_get_desc(b);
+                        pc.bb_size = (d.width.min(u32::MAX as u64) as u32, d.height);
+                    }
+                    com_release(b);
+                }
+            }
+            slot.store(addr, Ordering::Relaxed);
+        }
+        pc.last_swapchain = swapchain as usize;
+        pc.last_bb_refresh = pc.frame;
+    }
+
+    unsafe fn release_graveyard(pc: &mut PlaneCapture, all: bool) {
+        for g in pc.graveyard.iter_mut() {
+            if !g.0.is_null() && (all || pc.frame.saturating_sub(g.1) >= 60) {
+                com_release(g.0);
+                *g = (core::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// Stops the hook from using texture `i`, then parks it until the GPU is surely done.
+    unsafe fn retire_texture(pc: &mut PlaneCapture, i: usize) {
+        CAP_TEX[i].store(0, Ordering::Release);
+        CAP_TEX_DESC[i].store(0, Ordering::Release);
+        let old = core::mem::replace(&mut pc.tex[i], core::ptr::null_mut());
+        if old.is_null() {
+            return;
+        }
+        if let Some(slot) = pc.graveyard.iter_mut().find(|g| g.0.is_null()) {
+            *slot = (old, pc.frame);
+        } else {
+            viper::log!("viper-vr[hud]: retire queue full; keeping an old plane texture");
+        }
+    }
+
+    unsafe fn disarm_capture(pc: &mut PlaneCapture) {
+        HUD_ARMED.store(false, Ordering::Release);
+        with_spinlock(&SCAN_LOCK, || *SCAN.0.get() = ScanState::default());
+        SCAN_LIST.store(0, Ordering::Relaxed);
+        CAP_BITS.store(0, Ordering::Release);
+        CAP_SUBMITTED.store(false, Ordering::Release);
+        CAP_LIST.store(0, Ordering::Relaxed);
+        pc.tracker.reset();
+        pc.frame_planes = None;
+        pc.armed_frames = 0;
+    }
+
+    /// Present side of the HUD layer: arms the hook, keeps the textures matching the planes and
+    /// decides whether this frame uses the planes (`frame_planes`). Runs under IN_PRESENT.
+    unsafe fn plane_capture_present(swapchain: *mut c_void) {
+        let pc = &mut *PLANE_CAPTURE.0.get();
+        pc.frame = pc.frame.wrapping_add(1);
+        pc.frame_planes = None;
+        release_graveyard(pc, false);
+
+        let want = HOOKS_INSTALLED.load(Ordering::Acquire)
+            && ORIG_RESOURCE_BARRIER.load(Ordering::Acquire) != 0
+            && HUD_LAYER_AUTO.load(Ordering::Acquire)
+            && !SHUTTING_DOWN.load(Ordering::Acquire)
+            && (NATIVE_VR_ENABLED.load(Ordering::Acquire) || DIAG_FRAMES_LEFT.load(Ordering::Acquire) > 0);
+        if !want {
+            if HUD_ARMED.load(Ordering::Acquire) {
+                viper::log!("viper-vr[hud]: HUD layer off; using the backbuffer path");
+                // Free the plane copies (after the GPU is surely done with them).
+                for i in 0..2 {
+                    retire_texture(pc, i);
+                }
+                pc.stable_frames = 0;
+            }
+            disarm_capture(pc);
+            HUD_LAYER_STATE.store(0, Ordering::Release);
+            return;
+        }
+        if swapchain as usize != pc.last_swapchain || pc.frame.wrapping_sub(pc.last_bb_refresh) >= 120 {
+            refresh_backbuffers(pc, swapchain);
+        }
+        if !HUD_ARMED.load(Ordering::Acquire) {
+            viper::log!("viper-vr[hud]: HUD layer Auto: looking for the runtime's HUD plane");
+            HUD_LAYER_STATE.store(1, Ordering::Release);
+            pc.logged_not_found = false;
+            HUD_ARMED.store(true, Ordering::Release);
+            return; // this frame's lists were recorded before the hook was armed
+        }
+        pc.armed_frames = pc.armed_frames.saturating_add(1);
+
+        let bits = CAP_BITS.swap(0, Ordering::AcqRel);
+        let seen_bits = SEEN_BITS.swap(0, Ordering::AcqRel);
+        let submitted = CAP_SUBMITTED.swap(false, Ordering::AcqRel);
+        CAP_LIST.store(0, Ordering::Relaxed);
+        with_spinlock(&SCAN_LOCK, || *SCAN.0.get() = ScanState::default());
+        SCAN_LIST.store(0, Ordering::Relaxed);
+
+        if pc.device.is_null() {
+            if let Some(d) = dxgi_subobject_get_device(swapchain, &IID_ID3D12_DEVICE) {
+                pc.device = d;
+            }
+        }
+
+        // A complete plane pair, valid for this swapchain, in 10 frames in a row before the mod
+        // creates its textures (and so before the hook ever records a copy).
+        let seen = [
+            PlaneDesc::unpack(PLANE_SEEN[0].load(Ordering::Relaxed)),
+            PlaneDesc::unpack(PLANE_SEEN[1].load(Ordering::Relaxed)),
+        ];
+        let pair_ok = match (seen_bits & 7 == 7, seen[0], seen[1]) {
+            (true, Some(p0), Some(p1)) => {
+                let (s, h) = hud_planes::assign_roles(p0, p1, pc.bb_size);
+                let d = [p0, p1];
+                hud_planes::validate_pair(d[s], d[h], pc.bb_size)
+            }
+            _ => false,
+        };
+        pc.stable_frames = if pair_ok { pc.stable_frames.saturating_add(1) } else { 0 };
+        if pc.stable_frames >= 10 && !pc.device.is_null() && pc.create_failures < 3 {
+            for i in 0..2 {
+                let Some(want_desc) = seen[i] else {
+                    continue;
+                };
+                if !pc.tex[i].is_null() && pc.desc[i] == want_desc {
+                    continue;
+                }
+                if !pc.tex[i].is_null()
+                    && pc.last_create_frame != 0
+                    && pc.frame.wrapping_sub(pc.last_create_frame) < 120
+                {
+                    continue; // rate limit: a resize recreates, a flood of sizes does not
+                }
+                retire_texture(pc, i);
+                pc.last_create_frame = pc.frame;
+                match device_create_texture(pc.device, want_desc) {
+                    Some(t) => {
+                        pc.tex[i] = t;
+                        pc.desc[i] = want_desc;
+                        CAP_TEX_DESC[i].store(want_desc.pack(), Ordering::Release);
+                        CAP_TEX[i].store(t as usize, Ordering::Release);
+                        viper::log!(
+                            "viper-vr[hud]: plane {} is {}x{} fmt {}; capture texture ready",
+                            i,
+                            want_desc.width,
+                            want_desc.height,
+                            want_desc.format
+                        );
+                    }
+                    None => {
+                        pc.create_failures += 1;
+                        viper::log!("viper-vr[hud]: could not create the plane {} texture", i);
+                    }
+                }
+            }
+        }
+
+        let queue = COMPOSITE_QUEUE.load(Ordering::Acquire);
+        let xr_queue = CAPTURED_QUEUE.load(Ordering::Acquire);
+        // The eye copies run on the XR queue: the planes must be written on that same queue, or
+        // the two would race.
+        let queue_ok =
+            !NATIVE_VR_ENABLED.load(Ordering::Acquire) || xr_queue == 0 || queue == 0 || xr_queue == queue;
+        if !queue_ok && !pc.logged_queue {
+            pc.logged_queue = true;
+            viper::log!("viper-vr[hud]: the composite runs on another queue; HUD layer unavailable");
+        }
+        let captured = bits & 3 == 3
+            && pair_ok
+            && queue != 0
+            && submitted
+            && queue != 0
+            && queue_ok
+            && !pc.tex[0].is_null()
+            && !pc.tex[1].is_null();
+        match pc.tracker.on_present(captured) {
+            PathEvent::Activated => viper::log!(
+                "viper-vr[hud]: HUD layer active: eyes get the scene plane ({}x{}), the HUD plane ({}x{}) goes on its own layer",
+                pc.desc[0].width,
+                pc.desc[0].height,
+                pc.desc[1].width,
+                pc.desc[1].height
+            ),
+            PathEvent::FellBack => viper::log!(
+                "viper-vr[hud]: no HUD plane for {} frames; using the backbuffer path (HUD Panels)",
+                hud_planes::NO_COMPOSITE_FALLBACK_FRAMES
+            ),
+            PathEvent::None => {}
+        }
+        if !pc.tracker.active()
+            && !pc.logged_not_found
+            && pc.armed_frames >= hud_planes::NO_COMPOSITE_FALLBACK_FRAMES as u64
+            && pc.tex[0].is_null()
+        {
+            pc.logged_not_found = true;
+            viper::log!(
+                "viper-vr[hud]: no HUD plane found in {} frames (this runtime composites differently); using the backbuffer path (HUD Panels)",
+                hud_planes::NO_COMPOSITE_FALLBACK_FRAMES
+            );
+        }
+        HUD_LAYER_STATE.store(
+            if pc.tracker.active() {
+                2
+            } else if pc.armed_frames >= hud_planes::NO_COMPOSITE_FALLBACK_FRAMES as u64 {
+                3
+            } else {
+                1
+            },
+            Ordering::Release,
+        );
+        if captured {
+            let (s, h) = hud_planes::assign_roles(pc.desc[0], pc.desc[1], pc.bb_size);
+            pc.frame_planes = Some(FramePlanes {
+                scene: pc.tex[s],
+                scene_desc: pc.desc[s],
+                hud: pc.tex[h],
+                hud_desc: pc.desc[h],
+            });
+        }
+        if DIAG_FRAMES_LEFT.load(Ordering::Acquire) > 0 {
+            diag_present(pc, bits, seen_bits, captured);
+        }
+    }
+
+    /// This frame's planes, if the HUD layer is the path for it (Present thread only).
+    unsafe fn current_frame_planes() -> Option<FramePlanes> {
+        (*PLANE_CAPTURE.0.get()).frame_planes
+    }
+
+    /// The HUD layer is the current path, so the Peek panels stay off (Present thread only).
+    unsafe fn hud_layer_path_active() -> bool {
+        (*PLANE_CAPTURE.0.get()).tracker.active()
+    }
+
+    /// Shutdown: stop using the plane textures. They are deliberately not released (the game's
+    /// last command lists may still copy into them on the GPU; 40 MB once beats a device removal).
+    unsafe fn release_plane_capture() {
+        let pc = &mut *PLANE_CAPTURE.0.get();
+        disarm_capture(pc);
+        for i in 0..2 {
+            CAP_TEX[i].store(0, Ordering::Release);
+            CAP_TEX_DESC[i].store(0, Ordering::Release);
+            pc.tex[i] = core::ptr::null_mut();
+        }
+        release_graveyard(pc, false);
+        for a in BB_ADDRS.iter() {
+            a.store(0, Ordering::Relaxed);
+        }
+        if !pc.device.is_null() {
+            com_release(pc.device);
+            pc.device = core::ptr::null_mut();
+        }
+        HUD_LAYER_STATE.store(0, Ordering::Release);
+    }
+
+    // --- HUD Layer: Diagnose (menu; off by default, runs DIAG_FRAMES then stops itself) ---
+    //
+    // Logs the end-of-frame pattern so a runtime we could not measure (LARP, VIctory on NVIDIA)
+    // can be added: every barrier that touches a swapchain buffer, every wide shader-resource ->
+    // RENDER_TARGET release (the plane signature), the draws and copies in the list that takes a
+    // swapchain buffer out of PRESENT, and the submits. Detailed lines for the first frames, one
+    // summary line per frame after. Text only: no picture is ever read back, saved or sent. The
+    // draw/copy hooks are patched in only when a diagnose starts.
+
+    pub const DIAG_FRAMES: u32 = 120;
+    const DIAG_DETAIL_FRAMES: u32 = 4;
+    const DIAG_MAX_BUF: usize = 512 * 1024;
+    const DIAG_MAX_LINES_PER_FRAME: u32 = 400;
+
+    static DIAG_FRAMES_LEFT: AtomicU32 = AtomicU32::new(0);
+    static DIAG_ON: AtomicBool = AtomicBool::new(false);
+    static DIAG_DETAIL: AtomicBool = AtomicBool::new(false);
+    static HUD_DIAG_LOCK: AtomicBool = AtomicBool::new(false);
+    static DIAG_BUF: SyncCell<Option<String>> = SyncCell(UnsafeCell::new(None));
+    static DIAG_LINES: AtomicU32 = AtomicU32::new(0);
+    /// The list that last took a swapchain buffer out of PRESENT (any target state).
+    static DIAG_LIST: AtomicUsize = AtomicUsize::new(0);
+    /// 0 barrier calls, 1 swapchain-buffer transitions, 2 buffer-leaves-PRESENT, 3 wide SR->RT,
+    /// 4 draws in DIAG_LIST, 5 copies touching a swapchain buffer, 6 submits, 7 indirect draws.
+    static DIAG_COUNTS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+    static DIAG_DRAW_HOOKS: AtomicBool = AtomicBool::new(false);
+    static LIST_VTABLE: AtomicUsize = AtomicUsize::new(0);
+    /// Original command list functions for the on-demand diagnose hooks, by vtable slot.
+    static ORIG_LIST_FN: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+    const DIAG_SLOTS: [usize; 5] = [12, 13, 16, 17, 59];
+
+    fn diag_line(args: core::fmt::Arguments<'_>) {
+        if DIAG_LINES.fetch_add(1, Ordering::Relaxed) >= DIAG_MAX_LINES_PER_FRAME {
+            return;
+        }
+        with_spinlock(&HUD_DIAG_LOCK, || unsafe {
+            let buf = (*DIAG_BUF.0.get()).get_or_insert_with(String::new);
+            if buf.len() < DIAG_MAX_BUF {
+                let _ = core::fmt::Write::write_fmt(buf, args);
+                buf.push('\n');
+            }
+        });
+    }
+
+    unsafe fn diag_desc(res: usize) -> String {
+        if res == 0 {
+            return String::from("null");
+        }
+        let d = resource_get_desc(res as *mut c_void);
+        format!("{:x}[{}x{} f{} dim{} mips{}]", res, d.width, d.height, d.format, d.dimension, d.mip_levels)
+    }
+
+    unsafe fn diag_barriers(list: *mut c_void, batch: &[D3D12ResourceBarrier]) {
+        DIAG_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        let detail = DIAG_DETAIL.load(Ordering::Relaxed);
+        let diag_list = DIAG_LIST.load(Ordering::Relaxed);
+        for b in batch {
+            let Some(t) = transition_of(b) else {
+                if detail && list as usize == diag_list {
+                    diag_line(format_args!("  L{:x} barrier type {}", list as usize, b.type_));
+                }
+                continue;
+            };
+            if is_backbuffer(t.resource) {
+                DIAG_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                if t.before == hud_planes::RS_COMMON_PRESENT && t.after != 0 {
+                    DIAG_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                    DIAG_LIST.store(list as usize, Ordering::Relaxed);
+                }
+                if detail {
+                    diag_line(format_args!(
+                        "  L{:x} SWAPCHAIN {} {:x}->{:x} sub {:x}",
+                        list as usize,
+                        diag_desc(t.resource),
+                        t.before,
+                        t.after,
+                        t.subresource
+                    ));
+                }
+                continue;
+            }
+            let in_list = list as usize == DIAG_LIST.load(Ordering::Relaxed);
+            if hud_planes::is_plane_release(&t) {
+                let d = resource_get_desc(t.resource as *mut c_void);
+                if d.width >= hud_planes::PLANE_MIN_WIDTH as u64 {
+                    DIAG_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                    if detail {
+                        diag_line(format_args!(
+                            "  L{:x} SR->RT {} {:x}->{:x} sub {:x}{}",
+                            list as usize,
+                            diag_desc(t.resource),
+                            t.before,
+                            t.after,
+                            t.subresource,
+                            if in_list { " (in swapchain list)" } else { "" }
+                        ));
+                    }
+                    continue;
+                }
+            }
+            if detail && in_list {
+                diag_line(format_args!(
+                    "  L{:x} barrier {} {:x}->{:x} sub {:x}",
+                    list as usize,
+                    diag_desc(t.resource),
+                    t.before,
+                    t.after,
+                    t.subresource
+                ));
+            }
+        }
+    }
+
+    unsafe fn diag_exec(queue: *mut c_void, n: u32, lists: *const *mut c_void) {
+        DIAG_COUNTS[6].fetch_add(1, Ordering::Relaxed);
+        if lists.is_null() {
+            return;
+        }
+        let diag_list = DIAG_LIST.load(Ordering::Relaxed);
+        let mut has = false;
+        for i in 0..(n as usize).min(256) {
+            has |= *lists.add(i) as usize == diag_list;
+        }
+        if !DIAG_DETAIL.load(Ordering::Relaxed) {
+            return;
+        }
+        diag_line(format_args!(
+            "  EXEC q={:x} type={} lists={}{}",
+            queue as usize,
+            queue_get_desc(queue).type_,
+            n,
+            if has { " (has the swapchain list)" } else { "" }
+        ));
+    }
+
+    #[inline]
+    fn orig_list_fn(slot: usize) -> usize {
+        ORIG_LIST_FN[slot].load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn diag_in_list(list: *mut c_void) -> bool {
+        DIAG_ON.load(Ordering::Relaxed) && list as usize == DIAG_LIST.load(Ordering::Relaxed)
+    }
+
+    unsafe extern "system" fn hook_draw_instanced(list: *mut c_void, vc: u32, ic: u32, sv: u32, si: u32) {
+        let _guard = HookGuard::enter();
+        if diag_in_list(list) {
+            DIAG_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+            if DIAG_DETAIL.load(Ordering::Relaxed) {
+                diag_line(format_args!("  L{:x} DRAW vertices={} instances={}", list as usize, vc, ic));
+            }
+        }
+        let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = core::mem::transmute(orig_list_fn(12));
+        f(list, vc, ic, sv, si)
+    }
+
+    unsafe extern "system" fn hook_draw_indexed(list: *mut c_void, ic: u32, inst: u32, si: u32, bv: i32, sinst: u32) {
+        let _guard = HookGuard::enter();
+        if diag_in_list(list) {
+            DIAG_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+            if DIAG_DETAIL.load(Ordering::Relaxed) {
+                diag_line(format_args!("  L{:x} DRAW_INDEXED indices={} instances={}", list as usize, ic, inst));
+            }
+        }
+        let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) = core::mem::transmute(orig_list_fn(13));
+        f(list, ic, inst, si, bv, sinst)
+    }
+
+    unsafe extern "system" fn hook_execute_indirect(
+        list: *mut c_void,
+        sig: *mut c_void,
+        max: u32,
+        args: *mut c_void,
+        args_off: u64,
+        count: *mut c_void,
+        count_off: u64,
+    ) {
+        let _guard = HookGuard::enter();
+        if diag_in_list(list) {
+            DIAG_COUNTS[7].fetch_add(1, Ordering::Relaxed);
+            if DIAG_DETAIL.load(Ordering::Relaxed) {
+                diag_line(format_args!("  L{:x} EXECUTE_INDIRECT max={}", list as usize, max));
+            }
+        }
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64) =
+            core::mem::transmute(orig_list_fn(59));
+        f(list, sig, max, args, args_off, count, count_off)
+    }
+
+    unsafe extern "system" fn hook_copy_texture_region(
+        list: *mut c_void,
+        dst: *const D3D12TextureCopyLocation,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: *const D3D12TextureCopyLocation,
+        bx: *const D3D12Box,
+    ) {
+        let _guard = HookGuard::enter();
+        if DIAG_ON.load(Ordering::Relaxed) && !dst.is_null() && !src.is_null() {
+            let (d, s) = ((*dst).resource as usize, (*src).resource as usize);
+            if is_backbuffer(d) || is_backbuffer(s) || list as usize == DIAG_LIST.load(Ordering::Relaxed) {
+                DIAG_COUNTS[5].fetch_add(is_backbuffer(d) as u32 | is_backbuffer(s) as u32, Ordering::Relaxed);
+                if DIAG_DETAIL.load(Ordering::Relaxed) {
+                    diag_line(format_args!(
+                        "  L{:x} COPY_REGION dst {} (type {}) <- src {} (type {})",
+                        list as usize,
+                        diag_desc(d),
+                        (*dst).type_,
+                        diag_desc(s),
+                        (*src).type_
+                    ));
+                }
+            }
+        }
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12TextureCopyLocation,
+            u32,
+            u32,
+            u32,
+            *const D3D12TextureCopyLocation,
+            *const D3D12Box,
+        ) = core::mem::transmute(orig_list_fn(16));
+        f(list, dst, x, y, z, src, bx)
+    }
+
+    unsafe extern "system" fn hook_copy_resource(list: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+        let _guard = HookGuard::enter();
+        if DIAG_ON.load(Ordering::Relaxed) {
+            let (d, s) = (dst as usize, src as usize);
+            if is_backbuffer(d) || is_backbuffer(s) || list as usize == DIAG_LIST.load(Ordering::Relaxed) {
+                DIAG_COUNTS[5].fetch_add(is_backbuffer(d) as u32 | is_backbuffer(s) as u32, Ordering::Relaxed);
+                if DIAG_DETAIL.load(Ordering::Relaxed) {
+                    diag_line(format_args!(
+                        "  L{:x} COPY_RESOURCE dst {} <- src {}",
+                        list as usize,
+                        diag_desc(d),
+                        diag_desc(s)
+                    ));
+                }
+            }
+        }
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) = core::mem::transmute(orig_list_fn(17));
+        f(list, dst, src)
+    }
+
+    /// Patches the diagnose-only draw/copy hooks into the command list vtable (once).
+    unsafe fn install_diag_hooks() -> bool {
+        if DIAG_DRAW_HOOKS.load(Ordering::Acquire) {
+            return true;
+        }
+        let vt = LIST_VTABLE.load(Ordering::Acquire) as *mut usize;
+        if vt.is_null() {
+            return false;
+        }
+        let hooks: [usize; 5] = [
+            hook_draw_instanced as *const () as usize,
+            hook_draw_indexed as *const () as usize,
+            hook_copy_texture_region as *const () as usize,
+            hook_copy_resource as *const () as usize,
+            hook_execute_indirect as *const () as usize,
+        ];
+        for (k, &slot) in DIAG_SLOTS.iter().enumerate() {
+            ORIG_LIST_FN[slot].store(*vt.add(slot), Ordering::Release);
+            match patch_vtable_slot(vt.add(slot), hooks[k]) {
+                Some(prev) => ORIG_LIST_FN[slot].store(prev, Ordering::Release),
+                None => {
+                    // Undo what was patched so far.
+                    for &s2 in &DIAG_SLOTS[..k] {
+                        let _ = patch_vtable_slot(vt.add(s2), ORIG_LIST_FN[s2].load(Ordering::Acquire));
+                    }
+                    return false;
+                }
+            }
+        }
+        DIAG_DRAW_HOOKS.store(true, Ordering::Release);
+        true
+    }
+
+    unsafe fn uninstall_diag_hooks() {
+        if !DIAG_DRAW_HOOKS.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let vt = LIST_VTABLE.load(Ordering::Acquire) as *mut usize;
+        if vt.is_null() {
+            return;
+        }
+        for &slot in &DIAG_SLOTS {
+            let o = ORIG_LIST_FN[slot].load(Ordering::Acquire);
+            if o != 0 {
+                let _ = patch_vtable_slot(vt.add(slot), o);
+            }
+        }
+    }
+
+    fn diag_flush() {
+        let text = with_spinlock(&HUD_DIAG_LOCK, || unsafe { (*DIAG_BUF.0.get()).take() });
+        if let Some(text) = text {
+            for line in text.lines() {
+                viper::log!("viper-vr[hud-diag]{}", line);
+            }
+        }
+        DIAG_LINES.store(0, Ordering::Relaxed);
+    }
+
+    /// Present side of Diagnose: one summary line per frame, flush, stop at the end.
+    unsafe fn diag_present(pc: &mut PlaneCapture, bits: u32, seen_bits: u32, captured: bool) {
+        let left = DIAG_FRAMES_LEFT.load(Ordering::Acquire);
+        if left == 0 {
+            return;
+        }
+        let idx = DIAG_FRAMES - left + 1;
+        let c: [u32; 8] = core::array::from_fn(|i| DIAG_COUNTS[i].swap(0, Ordering::Relaxed));
+        diag_flush();
+        viper::log!(
+            "viper-vr[hud-diag] frame {}/{}: barrier calls {}, swapchain transitions {}, swapchain leaves PRESENT {}, wide SR->RT {}, draws in swapchain list {} (+{} indirect), copies with swapchain {}, submits {}, signature (confirmed,plane1,plane0) {:03b} copied {:02b}, valid pair frames {}, path {}",
+            idx,
+            DIAG_FRAMES,
+            c[0],
+            c[1],
+            c[2],
+            c[3],
+            c[4],
+            c[7],
+            c[5],
+            c[6],
+            seen_bits,
+            bits,
+            pc.stable_frames,
+            if captured { "HUD layer" } else { "backbuffer" }
+        );
+        DIAG_DETAIL.store(idx < DIAG_DETAIL_FRAMES, Ordering::Release);
+        if left == 1 {
+            DIAG_ON.store(false, Ordering::Release);
+            DIAG_DETAIL.store(false, Ordering::Release);
+            diag_flush();
+            let found = match HUD_LAYER_STATE.load(Ordering::Acquire) {
+                2 => "found the planes",
+                _ => "found no planes (backbuffer path)",
+            };
+            viper::log!("viper-vr[hud-diag] done: HUD layer {} (text log only)", found);
+        }
+        DIAG_FRAMES_LEFT.store(left - 1, Ordering::Release);
+    }
+
     // --- Native OpenXR + D3D12 Pipeline ---
 
     struct EyeSwapchain {
@@ -1964,6 +2917,16 @@ mod imp {
         /// panels, and the Fixed Ahead anchor.
         hud_rect: Option<XrRect2Di>,
         hud_anchor: Option<XrPosef>,
+        /// HUD layer: swapchain sized like the runtime's HUD plane (created on first use), its
+        /// plane description, and whether an image has been released into it yet.
+        hud_layer: Option<EyeSwapchain>,
+        hud_layer_desc: PlaneDesc,
+        hud_layer_failed: bool,
+        hud_layer_ready: bool,
+        /// The last frame with an eye copy used the HUD layer (so the quad, not the panels).
+        hud_layer_live: bool,
+        /// Swapchain formats the runtime offers (for the HUD layer swapchain).
+        xr_formats: Vec<i64>,
         frame_tracker: AerFrameTracker,
         session_state: i32,
         session_begun: bool,
@@ -1986,6 +2949,8 @@ mod imp {
         pfn_end_session: PfnXrEndSession,
         pfn_destroy_space: PfnXrDestroySpace,
         pfn_destroy_swapchain: PfnXrDestroySwapchain,
+        pfn_create_swapchain: PfnXrCreateSwapchain,
+        pfn_enum_images: PfnXrEnumerateSwapchainImages,
         pfn_acquire_image: PfnXrAcquireSwapchainImage,
         pfn_wait_image: PfnXrWaitSwapchainImage,
         pfn_release_image: PfnXrReleaseSwapchainImage,
@@ -2675,6 +3640,12 @@ mod imp {
                 screen_was_on: false,
                 hud_rect: None,
                 hud_anchor: None,
+                hud_layer: None,
+                hud_layer_desc: PlaneDesc { format: 0, width: 0, height: 0 },
+                hud_layer_failed: false,
+                hud_layer_ready: false,
+                hud_layer_live: false,
+                xr_formats: fmts[..(out_fmts as usize).min(fmts.len())].to_vec(),
                 frame_tracker: AerFrameTracker::new(),
                 session_state: XR_SESSION_STATE_IDLE,
                 session_begun: false,
@@ -2698,6 +3669,8 @@ mod imp {
                 pfn_end_session,
                 pfn_destroy_space,
                 pfn_destroy_swapchain,
+                pfn_create_swapchain,
+                pfn_enum_images,
                 pfn_acquire_image,
                 pfn_wait_image,
                 pfn_release_image,
@@ -2804,6 +3777,7 @@ mod imp {
             ipd_mm: u32,
             depth_scale: f32,
             hud_target: Option<(*mut c_void, u32, u32)>,
+            hud_layer_copy: Option<(*mut c_void, *mut c_void, u32, u32)>,
         ) -> bool {
             if targets.is_empty() || backbuffer.is_null() {
                 return false;
@@ -2844,7 +3818,7 @@ mod imp {
                     state_before: 0,
                     state_after: 0,
                 },
-            }; 4];
+            }; 6];
             let mut post_barriers = pre_barriers;
             let mut b_count = 0usize;
 
@@ -2967,7 +3941,23 @@ mod imp {
                 b_count += 1;
             }
 
+            // HUD layer: the HUD plane copy (premultiplied RGBA, whole texture) into the HUD layer
+            // swapchain image, in the same list as the eyes.
+            let layer_op = hud_layer_copy.filter(|&(src, dst, _, _)| !src.is_null() && !dst.is_null());
+            if let Some((src, dst, _, _)) = layer_op {
+                pre_barriers[b_count] = transition(src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                post_barriers[b_count] = transition(src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                b_count += 1;
+                pre_barriers[b_count] = transition(dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+                post_barriers[b_count] = transition(dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                b_count += 1;
+            }
+
             cmd_list_resource_barriers(self.cmd_list, &pre_barriers[..b_count]);
+
+            if let Some((src, dst, w, h)) = layer_op {
+                cmd_list_copy_texture_region(self.cmd_list, &sub0(dst), 0, 0, &sub0(src), &full_box(w, h));
+            }
 
             let src_loc = D3D12TextureCopyLocation {
                 resource: backbuffer,
@@ -3233,10 +4223,41 @@ mod imp {
                             }
                         }
 
+                        // HUD layer: this frame's planes, if the runtime composited them
+                        // and the HUD layer swapchain can take the HUD plane.
+                        let xr_fmt = XR_SWAPCHAIN_FMT.load(Ordering::Relaxed) as u32;
+                        let layer_planes = current_frame_planes()
+                            .filter(|p| acq_count > 0 && formats_copy_compatible(p.scene_desc.format, xr_fmt));
+                        let layer_planes = match layer_planes {
+                            Some(p) if self.ensure_hud_layer(p.hud_desc) => Some(p),
+                            _ => None,
+                        };
+                        let mut layer_img: Option<(u64, *mut c_void)> = None;
+                        if layer_planes.is_some() {
+                            if let Some(sc) = self.hud_layer.as_ref() {
+                                let h = sc.handle;
+                                let mut idx: u32 = 0;
+                                if (self.pfn_acquire_image)(h, &acq_info, &mut idx) >= 0 {
+                                    if (self.pfn_wait_image)(h, &wait_img_info) >= 0 {
+                                        let tex = sc.images.get(idx as usize).copied().unwrap_or(core::ptr::null_mut());
+                                        layer_img = Some((h, tex));
+                                    } else {
+                                        let _ = (self.pfn_release_image)(h, &rel_info);
+                                    }
+                                }
+                            }
+                        }
+                        // Without its swapchain image this frame, keep the old path.
+                        let layer_planes = layer_planes.filter(|_| layer_img.is_some_and(|(_, t)| !t.is_null()));
+                        let source = layer_planes.map(|p| p.scene).unwrap_or(backbuffer);
+                        // The Peek panels are the fallback: off while the HUD layer is the path.
+                        let panels_allowed = !(hud_layer_path_active() && !self.hud_layer_failed)
+                            && layer_planes.is_none();
+
                         // HUD in View: borrow the Screen View swapchain (unused while the
                         // screen is down) for a copy of the whole picture.
                         let mut hud_img: Option<(u64, *mut c_void, u32, u32)> = None;
-                        if HUD_VIEW_ON.load(Ordering::Acquire) && acq_count > 0 {
+                        if HUD_VIEW_ON.load(Ordering::Acquire) && panels_allowed && acq_count > 0 {
                             if let Some(sc) = self.screen.as_ref() {
                                 let (h, w, ht) = (sc.handle, sc.width, sc.height);
                                 let mut idx: u32 = 0;
@@ -3258,18 +4279,34 @@ mod imp {
 
                         let copied = self.copy_backbuffer_to_eyes(
                             queue,
-                            backbuffer,
+                            source,
                             &acquired[..acq_count],
                             use_convergence,
                             ipd_mm,
                             depth_scale,
                             hud_img.map(|(_, tex, w, h)| (tex, w, h)),
+                            layer_planes.zip(layer_img).map(|(p, (_, tex))| {
+                                (p.hud, tex, p.hud_desc.width, p.hud_desc.height)
+                            }),
                         );
                         if let Some((h, _, _, _)) = hud_img {
                             let _ = (self.pfn_release_image)(h, &rel_info);
                             if !copied {
                                 self.hud_rect = None;
                             }
+                        }
+                        if let Some((h, _)) = layer_img {
+                            let _ = (self.pfn_release_image)(h, &rel_info);
+                            if copied && layer_planes.is_some() {
+                                self.hud_layer_ready = true;
+                            }
+                        }
+                        if copied {
+                            // Frames without a copy keep the last decision.
+                            self.hud_layer_live = layer_planes.is_some();
+                        }
+                        if !panels_allowed {
+                            self.hud_rect = None;
                         }
 
                         for &(eye_idx, _) in &acquired[..acq_count] {
@@ -3326,7 +4363,11 @@ mod imp {
                     let mut layer_ptrs: [*const c_void; 5] = [core::ptr::null(); 5];
                     layer_ptrs[0] = (&proj_layer as *const XrCompositionLayerProjection).cast();
                     let mut layer_count = 1usize;
-                    let hud_quads = self.hud_quads(&views);
+                    let hud_quads = if self.hud_layer_live && self.hud_layer_ready {
+                        [self.hud_layer_quad(&views), None, None, None]
+                    } else {
+                        self.hud_quads(&views)
+                    };
                     for quad in hud_quads.iter().flatten() {
                         layer_ptrs[layer_count] = (quad as *const XrCompositionLayerQuad).cast();
                         layer_count += 1;
@@ -3372,42 +4413,171 @@ mod imp {
             FrameResult::Submitted
         }
 
+        /// Creates the HUD layer swapchain for a HUD plane of `desc` (again if the plane size
+        /// changed). False if the runtime cannot give one; then the old path stays.
+        unsafe fn ensure_hud_layer(&mut self, desc: PlaneDesc) -> bool {
+            if self.hud_layer.is_some() && self.hud_layer_desc == desc {
+                return true;
+            }
+            if self.hud_layer_failed {
+                return false;
+            }
+            if let Some(old) = self.hud_layer.take() {
+                self.wait_gpu_copy(200);
+                let _ = (self.pfn_destroy_swapchain)(old.handle);
+                self.hud_layer_ready = false;
+                self.hud_layer_live = false;
+            }
+            let fmt = select_xr_swapchain_format(desc.format, &self.xr_formats)
+                .filter(|&f| f > 0 && formats_copy_compatible(desc.format, f as u32));
+            let Some(fmt) = fmt else {
+                self.hud_layer_failed = true;
+                viper::log!("viper-vr[hud]: no OpenXR swapchain format fits the HUD plane (fmt {}); HUD layer unavailable", desc.format);
+                return false;
+            };
+            match self.create_color_swapchain(desc.width, desc.height, fmt) {
+                Ok(sc) => {
+                    viper::log!(
+                        "viper-vr[hud]: HUD layer swapchain {}x{} fmt {} ({} images)",
+                        desc.width,
+                        desc.height,
+                        fmt,
+                        sc.images.len()
+                    );
+                    self.hud_layer = Some(sc);
+                    self.hud_layer_desc = desc;
+                    true
+                }
+                Err(e) => {
+                    self.hud_layer_failed = true;
+                    viper::log!("viper-vr[hud]: HUD layer swapchain failed ({}); HUD layer unavailable", e);
+                    false
+                }
+            }
+        }
+
+        unsafe fn create_color_swapchain(&self, w: u32, h: u32, fmt: i64) -> Result<EyeSwapchain, String> {
+            let mut sc_ci = XrSwapchainCreateInfo {
+                ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
+                next: core::ptr::null(),
+                create_flags: 0,
+                usage_flags: XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                format: fmt,
+                sample_count: 1,
+                width: w,
+                height: h,
+                face_count: 1,
+                array_size: 1,
+                mip_count: 1,
+            };
+            let mut handle: u64 = XR_NULL_HANDLE;
+            let mut r = (self.pfn_create_swapchain)(self.session, &sc_ci, &mut handle);
+            if r < 0 || handle == XR_NULL_HANDLE {
+                sc_ci.usage_flags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+                r = (self.pfn_create_swapchain)(self.session, &sc_ci, &mut handle);
+            }
+            if r < 0 || handle == XR_NULL_HANDLE {
+                return Err(format!("create_swapchain_err={r}"));
+            }
+            let mut count: u32 = 0;
+            let r1 = (self.pfn_enum_images)(handle, 0, &mut count, core::ptr::null_mut());
+            if r1 < 0 || count == 0 || count > 16 {
+                let _ = (self.pfn_destroy_swapchain)(handle);
+                return Err(format!("enum_images_count_err={r1}(n={count})"));
+            }
+            let mut raw = vec![
+                XrSwapchainImageD3D12KHR {
+                    ty: XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR,
+                    next: core::ptr::null_mut(),
+                    texture: core::ptr::null_mut(),
+                };
+                count as usize
+            ];
+            let mut out: u32 = 0;
+            let r2 = (self.pfn_enum_images)(handle, count, &mut out, raw.as_mut_ptr());
+            if r2 < 0 || out == 0 {
+                let _ = (self.pfn_destroy_swapchain)(handle);
+                return Err(format!("enum_images_err={r2}"));
+            }
+            let images = raw[..(out as usize).min(raw.len())].iter().map(|i| i.texture).collect();
+            Ok(EyeSwapchain {
+                handle,
+                images,
+                width: w,
+                height: h,
+                last_image_rect: XrRect2Di {
+                    offset: XrOffset2Di { x: 0, y: 0 },
+                    extent: XrExtent2Di { width: w as i32, height: h as i32 },
+                },
+                last_true_fov: None,
+            })
+        }
+
+        /// Where the HUD sits: the VIEW space (Follow Head) or the Fixed Ahead anchor, shared by
+        /// the HUD layer and the HUD panels. `None` if no head pose is known yet.
+        fn hud_space_and_base(&mut self, views: &[XrView; 2], reanchor: bool) -> Option<(u64, XrPosef)> {
+            let head = center_eye_pose(&[views[0].pose, views[1].pose]);
+            if HUD_FIXED.load(Ordering::Relaxed) {
+                if reanchor || self.hud_anchor.is_none() {
+                    self.hud_anchor = head.map(hud_anchor_pose);
+                }
+                self.hud_anchor.map(|a| (self.local_space, a))
+            } else {
+                self.hud_anchor = None;
+                if self.view_space != XR_NULL_HANDLE {
+                    Some((self.view_space, XrPosef::IDENTITY))
+                } else {
+                    head.map(|h| (self.local_space, h))
+                }
+            }
+        }
+
+        /// HUD layer: the whole HUD plane as one quad straight ahead (HUD Size sets its width,
+        /// HUD Placement where it stays), blended with its premultiplied alpha.
+        fn hud_layer_quad(&mut self, views: &[XrView; 2]) -> Option<XrCompositionLayerQuad> {
+            let reanchor = HUD_REANCHOR.swap(false, Ordering::AcqRel);
+            let sc_handle = self.hud_layer.as_ref()?.handle;
+            let d = self.hud_layer_desc;
+            let (space, base) = self.hud_space_and_base(views, reanchor)?;
+            let hfov = (HUD_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
+            let (w, h) = hud_layer_quad_size(hfov, d.width, d.height);
+            Some(XrCompositionLayerQuad {
+                ty: XR_TYPE_COMPOSITION_LAYER_QUAD,
+                next: core::ptr::null(),
+                layer_flags: XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                space,
+                eye_visibility: XR_EYE_VISIBILITY_BOTH,
+                sub_image: XrSwapchainSubImage {
+                    swapchain: sc_handle,
+                    image_rect: XrRect2Di {
+                        offset: XrOffset2Di { x: 0, y: 0 },
+                        extent: XrExtent2Di { width: d.width as i32, height: d.height as i32 },
+                    },
+                    image_array_index: 0,
+                },
+                pose: hud_panel_pose(base, XrVector3f { x: 0.0, y: 0.0, z: -HUD_DISTANCE_M }),
+                size: XrExtent2Df { width: w, height: h },
+            })
+        }
+
         /// HUD in View: the quad layers that show the HUD parts of the last copied picture
         /// inside the comfortable view, head-locked (VIEW space) or fixed ahead (LOCAL space).
         fn hud_quads(&mut self, views: &[XrView; 2]) -> [Option<XrCompositionLayerQuad>; 4] {
             let mut out = [None; 4];
-            let fixed = HUD_FIXED.load(Ordering::Relaxed);
             let reanchor = HUD_REANCHOR.swap(false, Ordering::AcqRel);
             if !HUD_VIEW_ON.load(Ordering::Acquire) {
                 self.hud_anchor = None;
                 return out;
             }
-            let (Some(rect), Some(sc)) = (self.hud_rect, self.screen.as_ref()) else {
+            let (Some(rect), Some(sc_handle)) = (self.hud_rect, self.screen.as_ref().map(|sc| sc.handle)) else {
                 return out;
             };
             let hfov = (HUD_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
             let Some(panels) = hud_panels(rect, hfov, HUD_DISTANCE_M) else {
                 return out;
             };
-            let head = center_eye_pose(&[views[0].pose, views[1].pose]);
-            let (space, base) = if fixed {
-                if reanchor || self.hud_anchor.is_none() {
-                    self.hud_anchor = head.map(hud_anchor_pose);
-                }
-                match self.hud_anchor {
-                    Some(a) => (self.local_space, a),
-                    None => return out,
-                }
-            } else {
-                self.hud_anchor = None;
-                if self.view_space != XR_NULL_HANDLE {
-                    (self.view_space, XrPosef::IDENTITY)
-                } else {
-                    match head {
-                        Some(h) => (self.local_space, h),
-                        None => return out,
-                    }
-                }
+            let Some((space, base)) = self.hud_space_and_base(views, reanchor) else {
+                return out;
             };
             for (slot, p) in out.iter_mut().zip(panels.iter()) {
                 *slot = Some(XrCompositionLayerQuad {
@@ -3417,7 +4587,7 @@ mod imp {
                     space,
                     eye_visibility: XR_EYE_VISIBILITY_BOTH,
                     sub_image: XrSwapchainSubImage {
-                        swapchain: sc.handle,
+                        swapchain: sc_handle,
                         image_rect: p.image_rect,
                         image_array_index: 0,
                     },
@@ -3621,7 +4791,12 @@ mod imp {
                 com_release(self.cmd_alloc);
                 self.cmd_alloc = core::ptr::null_mut();
             }
-            for eye in self.eyes.iter_mut().chain(self.screen.iter_mut()) {
+            for eye in self
+                .eyes
+                .iter_mut()
+                .chain(self.screen.iter_mut())
+                .chain(self.hud_layer.iter_mut())
+            {
                 if eye.handle != XR_NULL_HANDLE {
                     let _ = (self.pfn_destroy_swapchain)(eye.handle);
                     eye.handle = XR_NULL_HANDLE;
@@ -3842,6 +5017,17 @@ mod imp {
             let present_slot = sc_vtable.add(8);
             let present1_slot = sc_vtable.add(22);
             let exec_slot = q_vtable.add(10);
+            // Command list vtable (ResourceBarrier = slot 26) for the HUD layer. Optional: without
+            // it the HUD layer is simply never found and everything else works as before.
+            let mut list_vtable: *mut usize = core::ptr::null_mut();
+            if let Some(alloc) = device_create_command_allocator(dummy_dev) {
+                if let Some(list) = device_create_command_list(dummy_dev, alloc) {
+                    list_vtable = *(list as *const *mut usize);
+                    let _ = cmd_list_close(list);
+                    com_release(list);
+                }
+                com_release(alloc);
+            }
 
             // Release all dummy objects immediately!
             com_release(dummy_sc);
@@ -3883,14 +5069,33 @@ mod imp {
             ORIG_PRESENT1.store(prev_present1, Ordering::Release);
             PRESENT1_SLOT_ADDR.store(present1_slot as usize, Ordering::Release);
 
+            if !list_vtable.is_null() {
+                let barrier_slot = list_vtable.add(26);
+                ORIG_RESOURCE_BARRIER.store(*barrier_slot, Ordering::Release);
+                match patch_vtable_slot(barrier_slot, hook_resource_barrier as *const () as usize) {
+                    Some(prev) => {
+                        ORIG_RESOURCE_BARRIER.store(prev, Ordering::Release);
+                        BARRIER_SLOT_ADDR.store(barrier_slot as usize, Ordering::Release);
+                        LIST_VTABLE.store(list_vtable as usize, Ordering::Release);
+                    }
+                    None => {
+                        ORIG_RESOURCE_BARRIER.store(0, Ordering::Release);
+                        viper::log!("viper-vr[hud]: ResourceBarrier hook unavailable; HUD layer off");
+                    }
+                }
+            } else {
+                viper::log!("viper-vr[hud]: no command list vtable; HUD layer off");
+            }
+
             HOOKS_INSTALLED.store(true, Ordering::Release);
             STAGE_BITS.fetch_or(STAGE_D3D12_HOOK_OK, Ordering::Release);
 
             viper::log!(
-                "viper-vr[d3d12]: hooks installed (Present=0x{:x}, Present1=0x{:x}, ExecuteCommandLists=0x{:x})",
+                "viper-vr[d3d12]: hooks installed (Present=0x{:x}, Present1=0x{:x}, ExecuteCommandLists=0x{:x}, ResourceBarrier=0x{:x})",
                 prev_present,
                 prev_present1,
-                prev_exec
+                prev_exec,
+                ORIG_RESOURCE_BARRIER.load(Ordering::Acquire)
             );
             Ok(())
         }
@@ -3976,6 +5181,60 @@ mod imp {
         HUD_VIEW_ON.store(on, Ordering::Release);
     }
 
+    /// HUD Layer: Auto (capture the runtime's HUD plane when it has one) or Off.
+    pub fn set_hud_layer(auto: bool) {
+        HUD_LAYER_AUTO.store(auto, Ordering::Release);
+    }
+
+    /// What the HUD layer is doing now (for the menu).
+    pub fn hud_layer_status() -> HudLayerStatus {
+        match HUD_LAYER_STATE.load(Ordering::Acquire) {
+            1 => HudLayerStatus::Looking,
+            2 => HudLayerStatus::Active,
+            3 => HudLayerStatus::NotFound,
+            _ => HudLayerStatus::Idle,
+        }
+    }
+
+    /// Starts HUD Layer: Diagnose (installs the D3D12 hooks if VR has not): a text log of the
+    /// end-of-frame GPU pattern, nothing else. Returns false if the hooks are unavailable.
+    pub fn start_hud_diagnose() -> bool {
+        if let Err(e) = install_hooks() {
+            viper::log!("viper-vr[hud-diag] cannot start: hooks unavailable ({})", e);
+            return false;
+        }
+        if ORIG_RESOURCE_BARRIER.load(Ordering::Acquire) == 0 {
+            viper::log!("viper-vr[hud-diag] cannot start: no ResourceBarrier hook");
+            return false;
+        }
+        let draws = unsafe { install_diag_hooks() };
+        for c in DIAG_COUNTS.iter() {
+            c.store(0, Ordering::Relaxed);
+        }
+        DIAG_DETAIL.store(true, Ordering::Release);
+        DIAG_FRAMES_LEFT.store(DIAG_FRAMES, Ordering::Release);
+        DIAG_ON.store(true, Ordering::Release);
+        viper::log!(
+            "viper-vr[hud-diag] start: {} frames, text log only (draw/copy hooks {}), HUD Layer {}, VR {}",
+            DIAG_FRAMES,
+            if draws { "on" } else { "unavailable" },
+            if HUD_LAYER_AUTO.load(Ordering::Acquire) { "Auto" } else { "Off" },
+            if NATIVE_VR_ENABLED.load(Ordering::Acquire) { "on" } else { "off" }
+        );
+        true
+    }
+
+    pub fn hud_diagnose_running() -> bool {
+        DIAG_FRAMES_LEFT.load(Ordering::Acquire) > 0
+    }
+
+    pub fn stop_hud_diagnose() {
+        if DIAG_FRAMES_LEFT.swap(0, Ordering::AcqRel) > 0 {
+            DIAG_ON.store(false, Ordering::Release);
+            viper::log!("viper-vr[hud-diag] stopped from the menu");
+        }
+    }
+
     pub fn reset_look_delta() {
         with_spinlock(&LOOK_LOCK, || unsafe {
             (*LOOK_TRACKER.0.get()).reset();
@@ -4024,6 +5283,15 @@ mod imp {
             if e_slot != 0 && e_orig != 0 {
                 let _ = patch_vtable_slot(e_slot as *mut usize, e_orig);
             }
+            HUD_ARMED.store(false, Ordering::Release);
+            DIAG_ON.store(false, Ordering::Release);
+            DIAG_FRAMES_LEFT.store(0, Ordering::Release);
+            let b_slot = BARRIER_SLOT_ADDR.swap(0, Ordering::AcqRel);
+            let b_orig = ORIG_RESOURCE_BARRIER.load(Ordering::Acquire);
+            if b_slot != 0 && b_orig != 0 {
+                let _ = patch_vtable_slot(b_slot as *mut usize, b_orig);
+            }
+            uninstall_diag_hooks();
             HOOKS_INSTALLED.store(false, Ordering::Release);
 
             // 2. Wait briefly for any in-flight hook call on the render thread to exit.
@@ -4046,6 +5314,12 @@ mod imp {
                     pipe.close();
                 }
             });
+            // The plane textures may still be in flight in the game's last lists; the pipeline's
+            // close above waited on the XR queue. Release them only when nothing is presenting.
+            if !IN_PRESENT.swap(true, Ordering::AcqRel) {
+                release_plane_capture();
+                IN_PRESENT.store(false, Ordering::Release);
+            }
 
             let q = CAPTURED_QUEUE.swap(0, Ordering::AcqRel);
             if q != 0 {
@@ -4137,6 +5411,22 @@ mod imp {
 
     pub fn set_hud_view(_on: bool, _hfov_deg: f32, _fixed_ahead: bool) {}
 
+    pub fn set_hud_layer(_auto: bool) {}
+
+    pub fn hud_layer_status() -> HudLayerStatus {
+        HudLayerStatus::Idle
+    }
+
+    pub fn start_hud_diagnose() -> bool {
+        false
+    }
+
+    pub fn hud_diagnose_running() -> bool {
+        false
+    }
+
+    pub fn stop_hud_diagnose() {}
+
     pub fn inject_external_look_pose(_yaw_rad: f32, _pitch_rad: f32, _sensitivity: f32) {}
 
     pub fn aer_next_eye_right() -> bool {
@@ -4165,5 +5455,6 @@ pub use imp::{
     latest_pose_sample, poll_release_native_fp_key, reanchor_screen, request_reinit,
     reset_look_delta, set_active, set_anti_blur_mode, set_image_mapping,
     set_hud_view, set_native_look, set_native_look_invert, set_screen_view, set_stereo_depth, shutdown, snapshot,
-    tap_native_fp_key,
+    tap_native_fp_key, set_hud_layer, hud_layer_status, start_hud_diagnose, hud_diagnose_running,
+    stop_hud_diagnose,
 };
