@@ -32,6 +32,7 @@
 
 extern crate alloc;
 
+mod hud_inset;
 mod hud_planes;
 mod native_fp;
 mod opentrack;
@@ -71,7 +72,7 @@ viper::register!(register);
 
 // --- Constants & bounds ----------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.3.11";
+const MOD_VERSION: &str = "0.3.16";
 
 static VR_SHARP_XML: &[u8] = include_bytes!("vr_sharp.xml");
 const VR_SHARP_MODIFIER_NAME: &str = "viper_vr_sharp";
@@ -166,6 +167,11 @@ const K_HUD_PLACEMENT: &str = "vr.hud_placement";
 /// HUD layer (0.3.11+): `auto` or `off`. `diagnose` runs the (text-only) diagnose once at start
 /// and is saved back as `auto`.
 const K_HUD_LAYER: &str = "vr.hud_layer";
+/// HUD Inset (0.3.15+): `game`, `90`, `80`, `75` or `70` (the game's safe zone while VR is on).
+const K_HUD_INSET: &str = "vr.hud_inset";
+/// The player's own safe zone (`x,y`), kept while ours is in place; given back when VR goes off,
+/// on unload, and at the next start after a crash.
+const K_HUD_INSET_SAVED: &str = "vr.hud_inset_saved";
 
 // --- Configuration ---------------------------------------------------------------------------------
 
@@ -558,6 +564,48 @@ impl HudLayer {
     }
 }
 
+/// HUD Inset: the game's own safe zone while VR is on (`None` = the game's / the player's value).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HudInset(Option<f32>);
+
+impl Default for HudInset {
+    fn default() -> Self {
+        HudInset(Some(0.75))
+    }
+}
+
+const HUD_INSET_STEPS: [Option<f32>; 5] = [None, Some(0.90), Some(0.80), Some(0.75), Some(0.70)];
+
+impl HudInset {
+    fn as_str(self) -> String {
+        match self.0 {
+            None => String::from("game"),
+            Some(v) => format!("{:.0}", v * 100.0),
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s == "game" {
+            return Some(HudInset(None));
+        }
+        let pct: f32 = s.parse().ok()?;
+        HUD_INSET_STEPS.iter().flatten().find(|v| libm::fabsf(**v * 100.0 - pct) < 0.5).map(|v| HudInset(Some(*v)))
+    }
+
+    fn next(self) -> Self {
+        let i = HUD_INSET_STEPS.iter().position(|v| *v == self.0).unwrap_or(0);
+        HudInset(HUD_INSET_STEPS[(i + 1) % HUD_INSET_STEPS.len()])
+    }
+
+    fn label(self) -> String {
+        match self.0 {
+            None => String::from("Game"),
+            Some(v) => format!("{:.0}%", v * 100.0),
+        }
+    }
+}
+
 /// The HUD Layer row cycles Auto -> Off -> Diagnose -> Auto. Diagnose is not a saved mode: it
 /// runs once (a few seconds, text log only) and the row goes back to Auto.
 fn hud_layer_row_next(layer: HudLayer, diagnosing: bool) -> (HudLayer, bool) {
@@ -740,6 +788,8 @@ struct VrConfig {
     hud_placement: HudPlacement,
     /// HUD layer (the runtime's own HUD plane, see-through, HUD-free eyes).
     hud_layer: HudLayer,
+    /// HUD Inset: the game's safe zone while VR is on.
+    hud_inset: HudInset,
 }
 
 impl Default for VrConfig {
@@ -775,6 +825,7 @@ impl Default for VrConfig {
             hud_size: HudSize::Medium,
             hud_placement: HudPlacement::FollowHead,
             hud_layer: HudLayer::Auto,
+            hud_inset: HudInset(Some(0.75)),
         }
     }
 }
@@ -943,6 +994,9 @@ impl VrConfig {
                 vr_d3d12::start_hud_diagnose();
             }
         }
+        if let Some(v) = store.get(K_HUD_INSET).as_deref().and_then(HudInset::parse) {
+            self.hud_inset = v;
+        }
         *self = self.clamped();
     }
 
@@ -989,6 +1043,7 @@ impl VrConfig {
         let _ = store.set(K_HUD_SIZE, self.hud_size.as_str());
         let _ = store.set(K_HUD_PLACEMENT, self.hud_placement.as_str());
         let _ = store.set(K_HUD_LAYER, self.hud_layer.as_str());
+        let _ = store.set(K_HUD_INSET, self.hud_inset.as_str());
     }
 
     /// Half-IPD in metres scaled by `depth_scale` (for AER left/right eye offset).
@@ -1201,9 +1256,21 @@ fn register(m: &mut Mod) {
         Ok(())
     });
 
+    // HUD Inset: the game's safe zone while VR is on, the player's own otherwise (once a second).
+    let s = shared.clone();
+    m.on_start(move |g| {
+        let s2 = s.clone();
+        g.every(HUD_INSET_TICK_MS, move |g| {
+            sync_hud_inset(g, &s2);
+            Ok(Flow::Continue)
+        });
+        Ok(())
+    });
+
     // Cleanly restore camera, unhook D3D12/DXGI vtables, and close OpenXR + UDP on unload.
     let s = shared.clone();
     m.on_unload(move |g| {
+        restore_hud_inset(g);
         shutdown_vr(g, &s, true);
         viper::log!("viper-vr: unloaded cleanly (camera restored, D3D12 hooks & OpenXR/UDP closed)");
         Ok(())
@@ -1844,12 +1911,70 @@ fn set_vr_enabled(g: &Game<'_>, shared: &Shared, on: bool) -> Result<()> {
             }
             sync_native_fp_fov(shared, false);
         }
+        sync_hud_inset(g, shared);
         viper::log!("viper-vr: enabled (cam={})", cam_mode.as_str());
     } else {
         shutdown_vr(g, shared, false);
+        sync_hud_inset(g, shared);
         viper::log!("viper-vr: disabled");
     }
     Ok(())
+}
+
+const HUD_INSET_TICK_MS: u64 = 1_000;
+
+/// The player's own safe zone, while ours is in place.
+fn hud_inset_saved(g: &Game<'_>) -> Option<hud_inset::SafeZone> {
+    g.store().get(K_HUD_INSET_SAVED).as_deref().and_then(hud_inset::SafeZone::from_store)
+}
+
+/// HUD Inset, one step: ours while VR is on (the player's value saved first, in the store, so a
+/// crash cannot lose it), the player's back otherwise. Only in the world, where the game's
+/// settings are loaded.
+fn sync_hud_inset(g: &Game<'_>, shared: &Shared) {
+    if g.player().is_err() {
+        return;
+    }
+    let Some(now) = hud_inset::read() else { return };
+    let cfg = shared.borrow().config;
+    let want = hud_inset::wanted(cfg.enabled, cfg.hud_inset.0);
+    let saved = hud_inset_saved(g);
+    let (keep, ask) = hud_inset::step(want, now, saved);
+    if keep != saved {
+        let store = g.store();
+        match keep {
+            Some(z) => {
+                let _ = store.set(K_HUD_INSET_SAVED, z.to_store());
+            }
+            None => {
+                store.remove(K_HUD_INSET_SAVED);
+            }
+        }
+        let _ = store.save();
+    }
+    if let Some(z) = ask {
+        let r = hud_inset::request(z);
+        if r != hud_inset::Outcome::Busy {
+            viper::log!(
+                "viper-vr[hud-inset]: safe zone {:.2}x{:.2} -> {:.2}x{:.2} ({:?}, {})",
+                now.x,
+                now.y,
+                z.x,
+                z.y,
+                r,
+                if want.is_some() { "VR on" } else { "the player's own" }
+            );
+        }
+    }
+}
+
+/// On unload: hand the player's own safe zone back now (kept in the store until the game has it,
+/// so the next start finishes the job if the game closes first).
+fn restore_hud_inset(g: &Game<'_>) {
+    if let Some(z) = hud_inset_saved(g) {
+        let r = hud_inset::request(z);
+        viper::log!("viper-vr[hud-inset]: unload, safe zone back to {:.2}x{:.2} ({:?})", z.x, z.y, r);
+    }
 }
 
 fn recenter_vr(g: &Game<'_>, shared: &Shared) -> Result<()> {
@@ -2566,6 +2691,9 @@ impl VrMenu {
             Row::action("HUD Placement")
                 .detail(cfg.hud_placement.label())
                 .description("Follow Head keeps the HUD in the same place in your view. Fixed Ahead leaves it straight ahead (Recenter moves it to where you look)."),
+            Row::action("HUD Inset")
+                .detail(cfg.hud_inset.label())
+                .description("Pulls the game's own HUD (minimap, notifications, help text, subtitles) in from the edges of the picture while VR is on, using the game's Safe Zone: 90%, 80%, 75% or 70% of the picture (70% is the smallest the game accepts). Game: the HUD where the game puts it. Works on every runtime. Your own Safe Zone setting comes back when VR is off."),
         ];
         Page::new(PAGE_MAIN, format!("VIper VR v{MOD_VERSION}"), rows)
     }
@@ -2980,6 +3108,10 @@ impl MenuHandler for VrMenu {
                 30 => {
                     self.update_config(g, menu, |c| c.hud_placement = c.hud_placement.next());
                     sync_screen_view(&self.shared);
+                }
+                31 => {
+                    self.update_config(g, menu, |c| c.hud_inset = c.hud_inset.next());
+                    sync_hud_inset(g, &self.shared);
                 }
                 _ => {}
             },
@@ -4579,7 +4711,19 @@ mod tests {
             shared: Rc::new(RefCell::new(VrState::default())),
         };
         let main = menu.main_page(0);
-        assert_eq!(main.rows.len(), 31);
+        assert_eq!(main.rows.len(), 32);
+
+        // HUD Inset: 75% by default, cycles Game -> 90 -> 80 -> 75 -> 70 -> Game, store round trip.
+        assert_eq!(def.hud_inset, HudInset(Some(0.75)));
+        let mut h = HudInset(None);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            h = h.next();
+            seen.push(h.label());
+            assert_eq!(HudInset::parse(&h.as_str()), Some(h));
+        }
+        assert_eq!(seen, ["90%", "80%", "75%", "70%", "Game"]);
+        assert_eq!(HudInset::parse("65"), None);
 
         // Invert Pitch / Invert Yaw default OFF and flip only their own axis.
         assert!(!def.invert_pitch && !def.invert_yaw);

@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.3.16
+
+- **HUD Inset: the game's HUD comes in from the edges, on every runtime.** With True Size the
+  minimap, notifications, help text and subtitles sat at the corners of the picture, outside the
+  comfortable view. The new menu row **HUD Inset** uses the game's own Safe Zone (the setting the
+  game's Display menu offers from 93% to 100%) and sets it to **75%** while VR is on, so the game
+  lays out its HUD 12.5% in from each edge. Choices: Game / 90% / 80% / 75% (default) / 70%
+  (70% is the smallest the game itself accepts). Nothing is drawn, copied or captured: it is the
+  game's own layout, so it works the same on LarpCity, Darner and VIctory.
+- Your own Safe Zone comes back when VR is turned off, when you pick Game, when the mod unloads,
+  and at the next start if the game closed while VR was on (the mod keeps your value in its own
+  settings until the game has it again). Measured: the change does not go into the game's
+  settings file.
+- The change goes through the game's settings manager, the same call the game's settings pages
+  make, so the HUD re-lays itself out at once. The mod touches nothing unless the game build,
+  the settings manager and the safe-zone setting all match what was measured, and it waits while
+  another settings change is pending.
+- Thanks to bobinson for the feedback on the HUD. The settings-manager entry point follows
+  LarpCity (GPL-3.0-or-later), which changes the title's settings the same way. Ideas only; no
+  code was copied.
+
 ## v0.3.15
 
 - **Controller menus work alongside every other mod**: **L3 + R3** opens the newest mod's "VIper Mods" picker even when older mods are installed, and while any mod menu is open the game gets no controller or menu-key input at all (B no longer punches, D-pad up no longer opens the phone) until you let go of the buttons. Native DualSense under every runtime, LARP included (VIper 707533a1).
