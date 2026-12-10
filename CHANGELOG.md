@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.12
+
+- **Hooks for motion-controller add-ons.** VIper VR can now share its OpenXR session with the
+  separate VIper VR Motion Controls add-on (Quest / Touch controllers, hand-aimed guns), so the
+  game never opens a second session. VIper VR itself stays an Xbox / PlayStation controller mod:
+  without the add-on nothing changes. Only when the add-on asks does VIper VR create an action
+  set for the hand controllers and pass their state on (export `motion.attach`).
+
 ## v0.3.11
 
 - **HUD Layer (experimental, needs a headset check).** On runtimes that keep the HUD apart from

@@ -1021,7 +1021,7 @@ mod imp {
 
     use crate::openxr::win_xr::{
         copy_cstr, cstr_buf_to_string, get_xr_proc, load_get_instance_proc_addr, resolve_kernel,
-        resolve_kernel_sym, to_wide_nul, PfnXrBeginSession, PfnXrCreateInstance,
+        resolve_kernel_sym, to_wide_nul, PfnXrBeginSession, PfnXrGetInstanceProcAddr, PfnXrCreateInstance,
         PfnXrCreateReferenceSpace, PfnXrCreateSession, PfnXrDestroyInstance, PfnXrDestroySession,
         PfnXrDestroySpace, PfnXrEndSession, PfnXrEnumerateInstanceExtensionProperties,
         PfnXrGetInstanceProperties, PfnXrGetSystem, PfnXrLocateViews, PfnXrPollEvent,
@@ -2905,6 +2905,11 @@ mod imp {
         instance: u64,
         session: u64,
         local_space: u64,
+        /// The runtime's `xrGetInstanceProcAddr` (motion controllers load their calls with it).
+        gipa: PfnXrGetInstanceProcAddr,
+        /// Motion controllers for an add-on (`motion_input`): created only once one asks.
+        motion: Option<crate::motion_input::XrControllers>,
+        motion_failed: bool,
         /// VIEW reference space (head-locked HUD panels); `XR_NULL_HANDLE` if the runtime
         /// refused it, then the panels are placed from the located head pose instead.
         view_space: u64,
@@ -3633,6 +3638,9 @@ mod imp {
                 instance,
                 session,
                 local_space,
+                gipa,
+                motion: None,
+                motion_failed: false,
                 view_space,
                 eyes: [left_eye, right_eye],
                 screen,
@@ -4031,6 +4039,53 @@ mod imp {
             true
         }
 
+        /// Motion controllers for an add-on: creates the action set the first time one asks, then
+        /// syncs it and publishes the controllers with this frame's head pose. Does nothing (and
+        /// creates nothing) while no add-on wants them.
+        unsafe fn sample_motion(&mut self, frame_state: &XrFrameState, views_ok: bool, views: &[XrView]) {
+            use crate::motion_input as mi;
+            let now = viper_rt::sys::now_ms();
+            if !mi::wanted(now) {
+                return;
+            }
+            let Some(block) = mi::block() else { return };
+            if self.motion.is_none() {
+                if self.motion_failed {
+                    return;
+                }
+                match mi::XrControllers::create(self.gipa, self.instance, self.session) {
+                    Ok(m) => {
+                        viper::log!("viper-vr[d3d12]: motion controllers attached for an add-on");
+                        self.motion = Some(m);
+                        block.status.store(mi::S_RUNNING, Ordering::Release);
+                    }
+                    Err(e) => {
+                        viper::log!("viper-vr[d3d12]: motion controllers unavailable: {}", e);
+                        self.motion_failed = true;
+                        block.status.store(mi::S_FAILED, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            let head = if views_ok {
+                let mut poses = [XrPosef::IDENTITY; 2];
+                let n = views.len().min(2);
+                for (dst, v) in poses.iter_mut().zip(views) {
+                    *dst = v.pose;
+                }
+                center_eye_pose(&poses[..n]).map(|c| mi::Pose {
+                    p: [c.position.x, c.position.y, c.position.z],
+                    q: [c.orientation.x, c.orientation.y, c.orientation.z, c.orientation.w],
+                })
+            } else {
+                None
+            };
+            if let Some(m) = &self.motion {
+                let snap = m.sample(self.session, self.local_space, frame_state.predicted_display_time, head);
+                block.write(&snap, now);
+            }
+        }
+
         unsafe fn submit_frame(
             &mut self,
             swapchain: *mut c_void,
@@ -4135,6 +4190,9 @@ mod imp {
                     }
                 }
             }
+
+            // 3a. Motion controllers, only while an add-on wants them (see `motion_input`).
+            self.sample_motion(&frame_state, loc_res >= 0 && view_count >= 1, &views[..(view_count as usize).min(2)]);
 
             // 3b. Screen View: the whole game picture on a flat screen (menus, map, HUD).
             let screen_on = SCREEN_VIEW_ON.load(Ordering::Acquire) && self.screen.is_some();
@@ -4802,6 +4860,12 @@ mod imp {
                     eye.handle = XR_NULL_HANDLE;
                 }
                 eye.images.clear();
+            }
+            if let Some(mut m) = self.motion.take() {
+                m.destroy();
+            }
+            if let Some(b) = crate::motion_input::block() {
+                b.status.store(crate::motion_input::S_IDLE, Ordering::Release);
             }
             if self.view_space != XR_NULL_HANDLE {
                 let _ = (self.pfn_destroy_space)(self.view_space);

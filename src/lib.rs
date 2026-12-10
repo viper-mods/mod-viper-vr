@@ -36,6 +36,7 @@ mod hud_planes;
 mod native_fp;
 mod opentrack;
 mod openxr;
+mod motion_input;
 mod vr_d3d12;
 
 use alloc::format;
@@ -1096,7 +1097,7 @@ type Shared = Rc<RefCell<VrState>>;
 #[cfg_attr(test, allow(dead_code))]
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "VIper VR v0.3.11: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
+        "VIper VR v0.3.12: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
     );
 
     let shared: Shared = Rc::new(RefCell::new(VrState::default()));
@@ -1121,6 +1122,17 @@ fn register(m: &mut Mod) {
         start_hud_peek(&s);
         Ok(())
     });
+
+    // Motion controllers for the VIper VR Motion Controls add-on. Nothing happens until an add-on
+    // calls this; see `motion_input`.
+    m.export(
+        "motion.attach",
+        "-> [abi, block address]: hand controllers for an add-on (VIper VR Motion Controls)",
+        |_, _| {
+            let addr = motion_input::attach(viper_rt::sys::now_ms());
+            Ok(viper::Args::new().with(motion_input::BLOCK_ABI as i64).with(addr as i64))
+        },
+    );
 
     // Optional unbound VR toggle action so players can bind a direct toggle key if desired.
     let s = shared.clone();
