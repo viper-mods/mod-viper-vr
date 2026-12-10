@@ -69,7 +69,7 @@ viper::register!(register);
 
 // --- Constants & bounds ----------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.3.6";
+const MOD_VERSION: &str = "0.3.7";
 
 static VR_SHARP_XML: &[u8] = include_bytes!("vr_sharp.xml");
 const VR_SHARP_MODIFIER_NAME: &str = "viper_vr_sharp";
