@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.13
+
+- **Smooth again on runtimes without a HUD plane (LARP, and others).** 0.3.11 kept looking for
+  the HUD plane after it had given up and gone back to the HUD Panels, and the HUD Layer: Diagnose
+  left its draw and copy hooks on every game command list after it finished. Now, when no HUD
+  plane shows up in the first 60 frames, the mod stops looking and takes its hook off the game's
+  barriers, so that path costs what 0.3.9 did. It looks again only when the game's swapchain or the
+  HUD Layer setting changes, or a Diagnose starts. Diagnose removes its extra hooks when it ends,
+  and HUD Layer Off takes the barrier hook out too. Darner, where the HUD plane is found, is
+  unchanged.
+- The mod log gets one timing line every 10 seconds (`viper-vr[perf]`: presents per second, frame
+  interval, the mod's own time per frame, headset frames, submits per frame, which hooks are in),
+  so slowdowns can be compared between runtimes and versions.
+- LARP: the HUD Layer cannot work there. LARP draws the HUD into the finished picture with one draw
+  of the game's own, so there is no separate HUD picture to take. LARP keeps the HUD Panels.
+
 ## v0.3.12
 
 - **Hooks for motion-controller add-ons.** VIper VR can now share its OpenXR session with the

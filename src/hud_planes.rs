@@ -316,6 +316,113 @@ impl PathTracker {
     }
 }
 
+/// Whether the search for the HUD plane should stop for good (until the swapchain or a setting
+/// changes): armed for `NO_COMPOSITE_FALLBACK_FRAMES` Presents without a single trace of a plane,
+/// never active, and no Diagnose running. Then the barrier hook comes out and the backbuffer path
+/// costs what it did before the HUD layer existed. A runtime that showed a plane once (Darner)
+/// keeps looking, so a short gap there never ends the HUD layer.
+pub fn should_stop_looking(armed_frames: u64, ever_seen: bool, ever_active: bool, diagnosing: bool) -> bool {
+    !diagnosing && !ever_seen && !ever_active && armed_frames >= NO_COMPOSITE_FALLBACK_FRAMES as u64
+}
+
+/// Whether `sc` was presented while the search ran.
+pub fn swapchain_searched(searched: &[usize], sc: usize) -> bool {
+    sc != 0 && searched.contains(&sc)
+}
+
+/// Remembers a swapchain presented while the search runs (the oldest one goes when full).
+pub fn note_searched(searched: &mut [usize], sc: usize) {
+    if sc == 0 || searched.is_empty() || searched.contains(&sc) {
+        return;
+    }
+    match searched.iter().position(|&s| s == 0) {
+        Some(i) => searched[i] = sc,
+        None => {
+            searched.rotate_left(1);
+            let last = searched.len() - 1;
+            searched[last] = sc;
+        }
+    }
+}
+
+/// How often the frame timing line goes to the log (seconds).
+pub const TIMING_REPORT_SECS: i64 = 10;
+
+/// Per-Present timing, summed over a window and reported every `TIMING_REPORT_SECS` (Present
+/// thread only; a few integer adds a frame).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTiming {
+    window_start: i64,
+    last_present: i64,
+    presents: u64,
+    interval_sum: i64,
+    interval_max: i64,
+    mod_sum: i64,
+    mod_max: i64,
+}
+
+/// One window of `FrameTiming`, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimingReport {
+    pub secs: f64,
+    pub presents: u64,
+    pub per_sec: f64,
+    pub interval_avg_ms: f64,
+    pub interval_max_ms: f64,
+    pub mod_avg_ms: f64,
+    pub mod_max_ms: f64,
+}
+
+impl FrameTiming {
+    pub const fn new() -> Self {
+        Self { window_start: 0, last_present: 0, presents: 0, interval_sum: 0, interval_max: 0, mod_sum: 0, mod_max: 0 }
+    }
+
+    /// One Present: `start`/`end` are the counter values around the mod's own work in it, `hz`
+    /// the counter frequency. Returns the window's report once it is `TIMING_REPORT_SECS` old.
+    pub fn on_present(&mut self, start: i64, end: i64, hz: i64) -> Option<TimingReport> {
+        if hz <= 0 {
+            return None;
+        }
+        if self.window_start == 0 {
+            self.window_start = start;
+        }
+        if self.last_present != 0 {
+            let iv = start.saturating_sub(self.last_present).max(0);
+            self.interval_sum = self.interval_sum.saturating_add(iv);
+            self.interval_max = self.interval_max.max(iv);
+        }
+        self.last_present = start;
+        let m = end.saturating_sub(start).max(0);
+        self.mod_sum = self.mod_sum.saturating_add(m);
+        self.mod_max = self.mod_max.max(m);
+        self.presents += 1;
+        let elapsed = end.saturating_sub(self.window_start);
+        if elapsed < TIMING_REPORT_SECS.saturating_mul(hz) {
+            return None;
+        }
+        let ms = |t: i64| t as f64 * 1000.0 / hz as f64;
+        let secs = elapsed as f64 / hz as f64;
+        let n = self.presents.max(1) as f64;
+        let intervals = self.presents.saturating_sub(1).max(1) as f64;
+        let r = TimingReport {
+            secs,
+            presents: self.presents,
+            per_sec: self.presents as f64 / secs,
+            interval_avg_ms: ms(self.interval_sum) / intervals,
+            interval_max_ms: ms(self.interval_max),
+            mod_avg_ms: ms(self.mod_sum) / n,
+            mod_max_ms: ms(self.mod_max),
+        };
+        let last = self.last_present;
+        *self = Self::new();
+        // The next window's first interval is measured from this Present.
+        self.last_present = last;
+        self.window_start = end;
+        Some(r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,5 +984,66 @@ mod tests {
         assert_eq!(p.on_present(false), PathEvent::FellBack);
         assert!(!p.active());
         assert_eq!(p.on_present(true), PathEvent::Activated);
+    }
+
+    #[test]
+    fn stops_looking_only_on_a_runtime_without_any_plane() {
+        let n = NO_COMPOSITE_FALLBACK_FRAMES as u64;
+        // LARP / VIctory: nothing in 60 armed frames -> stop, the barrier hook comes out.
+        assert!(!should_stop_looking(n - 1, false, false, false));
+        assert!(should_stop_looking(n, false, false, false));
+        // Darner: a plane seen once, or the layer active once, keeps the search on.
+        assert!(!should_stop_looking(10 * n, true, false, false));
+        assert!(!should_stop_looking(10 * n, false, true, false));
+        // Diagnose keeps the hook in while it runs.
+        assert!(!should_stop_looking(10 * n, false, false, true));
+    }
+
+    #[test]
+    fn frame_timing_reports_every_ten_seconds() {
+        let hz = 10_000_000i64; // 100 ns ticks
+        let mut t = FrameTiming::new();
+        let frame = hz / 50; // 20 ms
+        let work = hz / 2000; // 0.5 ms
+        let mut now = hz; // nonzero start
+        let mut report = None;
+        for i in 0..600 {
+            let extra = if i == 300 { hz / 10 } else { 0 }; // one 100 ms hitch
+            now += frame + extra;
+            if let Some(r) = t.on_present(now, now + work, hz) {
+                report = Some((i, r));
+                break;
+            }
+        }
+        let (i, r) = report.expect("a report within 10 s of presents");
+        assert!(i >= 490 && i <= 500, "about 10 s of 20 ms frames, got {i}");
+        assert!((r.mod_avg_ms - 0.5).abs() < 1e-6);
+        assert!((r.mod_max_ms - 0.5).abs() < 1e-6);
+        assert!((r.interval_max_ms - 120.0).abs() < 1e-6, "the hitch shows as the max");
+        assert!(r.interval_avg_ms > 20.0 && r.interval_avg_ms < 20.3);
+        assert!(r.per_sec > 45.0 && r.per_sec < 51.0);
+        // The next window starts fresh and measures from the last Present.
+        now += frame;
+        assert!(t.on_present(now, now + work, hz).is_none());
+        assert_eq!(t.presents, 1);
+        assert_eq!(t.interval_max, frame);
+        // A bad frequency never divides by zero.
+        assert!(FrameTiming::new().on_present(1, 2, 0).is_none());
+    }
+
+    #[test]
+    fn two_swapchains_in_turn_do_not_wake_a_stopped_search() {
+        let mut seen = [0usize; 4];
+        note_searched(&mut seen, 0xA);
+        note_searched(&mut seen, 0xB);
+        note_searched(&mut seen, 0xA);
+        assert!(swapchain_searched(&seen, 0xA) && swapchain_searched(&seen, 0xB));
+        assert!(!swapchain_searched(&seen, 0xC), "a new swapchain wakes the search");
+        assert!(!swapchain_searched(&seen, 0));
+        for sc in 1..=5 {
+            note_searched(&mut seen, 0x100 + sc);
+        }
+        assert!(!swapchain_searched(&seen, 0x101), "the oldest goes when full");
+        assert!(swapchain_searched(&seen, 0x105));
     }
 }

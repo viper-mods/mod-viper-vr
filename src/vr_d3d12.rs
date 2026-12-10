@@ -1017,7 +1017,7 @@ mod imp {
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     use crate::openxr::win_xr::{
         copy_cstr, cstr_buf_to_string, get_xr_proc, load_get_instance_proc_addr, resolve_kernel,
@@ -1788,6 +1788,7 @@ mod imp {
         command_lists: *const *mut c_void,
     ) {
         let _guard = HookGuard::enter();
+        PERF_SUBMITS.fetch_add(1, Ordering::Relaxed);
         if HUD_ARMED.load(Ordering::Relaxed) {
             note_composite_submit(queue, num_command_lists, command_lists);
         }
@@ -1851,7 +1852,15 @@ mod imp {
         if IN_PRESENT.swap(true, Ordering::AcqRel) {
             return;
         }
+        let t0 = perf_qpc();
+        present_body(swapchain);
+        perf_present(t0);
+        IN_PRESENT.store(false, Ordering::Release);
+    }
 
+    /// The mod's work in one Present (under IN_PRESENT).
+    #[inline]
+    unsafe fn present_body(swapchain: *mut c_void) {
         // HUD layer: arm/disarm the plane capture and decide this frame's path (cheap when off).
         plane_capture_present(swapchain);
 
@@ -1875,7 +1884,6 @@ mod imp {
                 }
                 PIPELINE_LOCK.store(false, Ordering::Release);
             }
-            IN_PRESENT.store(false, Ordering::Release);
             return;
         }
 
@@ -1935,8 +1943,6 @@ mod imp {
                 PIPELINE_LOCK.store(false, Ordering::Release);
             }
         }
-
-        IN_PRESENT.store(false, Ordering::Release);
     }
 
     unsafe extern "system" fn hook_present(
@@ -2010,6 +2016,121 @@ mod imp {
     static COMPOSITE_QUEUE: AtomicUsize = AtomicUsize::new(0);
     /// 0 off, 1 looking, 2 active (plane capture), 3 not found (backbuffer path).
     static HUD_LAYER_STATE: AtomicU32 = AtomicU32::new(0);
+    /// No plane on this runtime: the search stopped and the barrier hook is out until the
+    /// swapchain or a setting changes (or a Diagnose starts).
+    static HUD_DORMANT: AtomicBool = AtomicBool::new(false);
+    /// The ResourceBarrier slot holds the mod's hook now (it is in only while it is needed).
+    static BARRIER_PATCHED: AtomicBool = AtomicBool::new(false);
+    static BARRIER_PATCH_LOCK: AtomicBool = AtomicBool::new(false);
+
+    /// Puts the ResourceBarrier hook in or takes it out. Out, the game's barriers never reach the
+    /// mod (the mod's own lists call the original directly either way). Cheap when nothing
+    /// changes: one atomic load.
+    unsafe fn set_barrier_hook(on: bool) {
+        if BARRIER_PATCHED.load(Ordering::Acquire) == on {
+            return;
+        }
+        with_spinlock(&BARRIER_PATCH_LOCK, || {
+            if BARRIER_PATCHED.load(Ordering::Acquire) == on {
+                return;
+            }
+            let slot = BARRIER_SLOT_ADDR.load(Ordering::Acquire) as *mut usize;
+            let orig = ORIG_RESOURCE_BARRIER.load(Ordering::Acquire);
+            if slot.is_null() || orig == 0 {
+                return;
+            }
+            let hook = hook_resource_barrier as *const () as usize;
+            if on {
+                if let Some(prev) = patch_vtable_slot(slot, hook) {
+                    if prev != hook {
+                        ORIG_RESOURCE_BARRIER.store(prev, Ordering::Release);
+                    }
+                    BARRIER_PATCHED.store(true, Ordering::Release);
+                }
+            } else {
+                // Someone hooked the slot on top of the mod: leave the chain alone (the hook
+                // stays a passthrough then).
+                if core::ptr::read_volatile(slot) != hook {
+                    return;
+                }
+                if patch_vtable_slot(slot, orig).is_some() {
+                    BARRIER_PATCHED.store(false, Ordering::Release);
+                }
+            }
+        });
+    }
+
+    // --- Frame timing (one log line every 10 s, to compare runtimes and versions) ---
+
+    static PERF_QPC_FN: AtomicUsize = AtomicUsize::new(0);
+    static PERF_QPF: AtomicI64 = AtomicI64::new(0);
+    /// ExecuteCommandLists calls since the last report.
+    static PERF_SUBMITS: AtomicU32 = AtomicU32::new(0);
+    static PERF_TIMING: SyncCell<hud_planes::FrameTiming> =
+        SyncCell(UnsafeCell::new(hud_planes::FrameTiming::new()));
+    static PERF_LAST_XR_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+    fn perf_qpc() -> i64 {
+        let mut f = PERF_QPC_FN.load(Ordering::Relaxed);
+        if f == 0 {
+            unsafe {
+                if let Some(p) = resolve_kernel_sym("QueryPerformanceFrequency") {
+                    let qpf: unsafe extern "system" fn(*mut i64) -> i32 = core::mem::transmute(p);
+                    let mut hz = 0i64;
+                    if qpf(&mut hz) != 0 && hz > 0 {
+                        PERF_QPF.store(hz, Ordering::Relaxed);
+                    }
+                }
+                f = resolve_kernel_sym("QueryPerformanceCounter").map(|p| p as usize).unwrap_or(usize::MAX);
+            }
+            PERF_QPC_FN.store(f, Ordering::Relaxed);
+        }
+        if f == usize::MAX {
+            return 0;
+        }
+        let qpc: unsafe extern "system" fn(*mut i64) -> i32 = unsafe { core::mem::transmute(f) };
+        let mut v = 0i64;
+        unsafe {
+            let _ = qpc(&mut v);
+        }
+        v
+    }
+
+    /// Present thread (under IN_PRESENT): sums this Present and logs the window every 10 s.
+    unsafe fn perf_present(t0: i64) {
+        if t0 == 0 {
+            return;
+        }
+        let t1 = perf_qpc();
+        let timing = &mut *PERF_TIMING.0.get();
+        let Some(r) = timing.on_present(t0, t1, PERF_QPF.load(Ordering::Relaxed)) else {
+            return;
+        };
+        let submits = PERF_SUBMITS.swap(0, Ordering::Relaxed);
+        let xr = FRAMES_SUBMITTED.load(Ordering::Relaxed);
+        let xr_frames = xr.saturating_sub(PERF_LAST_XR_FRAMES.swap(xr, Ordering::Relaxed));
+        let hud = match HUD_LAYER_STATE.load(Ordering::Relaxed) {
+            1 => "looking",
+            2 => "active",
+            3 => "not found (Panels)",
+            _ => "off",
+        };
+        viper::log!(
+            "viper-vr[perf] last {:.1} s: {} presents ({:.1}/s), present interval avg {:.2} ms max {:.1} ms, mod time per present avg {:.3} ms max {:.2} ms, headset frames {}, submits per present {:.0}, HUD layer {}, barrier hook {}, diagnose hooks {}",
+            r.secs,
+            r.presents,
+            r.per_sec,
+            r.interval_avg_ms,
+            r.interval_max_ms,
+            r.mod_avg_ms,
+            r.mod_max_ms,
+            xr_frames,
+            submits as f64 / r.presents.max(1) as f64,
+            hud,
+            if BARRIER_PATCHED.load(Ordering::Relaxed) { "in" } else { "out" },
+            if DIAG_DRAW_HOOKS.load(Ordering::Relaxed) { "in" } else { "out" }
+        );
+    }
 
     const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
 
@@ -2040,6 +2161,12 @@ mod imp {
         logged_not_found: bool,
         logged_queue: bool,
         frame_planes: Option<FramePlanes>,
+        /// Since the last swapchain change: any trace of a plane, and the HUD layer ever active.
+        ever_seen: bool,
+        ever_active: bool,
+        /// The swapchains presented while the search ran (a runtime may present two in turn,
+        /// e.g. with frame generation): only another one wakes a stopped search.
+        searched: [usize; 4],
     }
 
     static PLANE_CAPTURE: SyncCell<PlaneCapture> = SyncCell(UnsafeCell::new(PlaneCapture {
@@ -2059,6 +2186,9 @@ mod imp {
         logged_not_found: false,
         logged_queue: false,
         frame_planes: None,
+        ever_seen: false,
+        ever_active: false,
+        searched: [0; 4],
     }));
 
     #[inline]
@@ -2362,13 +2492,33 @@ mod imp {
                 pc.stable_frames = 0;
             }
             disarm_capture(pc);
+            HUD_DORMANT.store(false, Ordering::Release);
             HUD_LAYER_STATE.store(0, Ordering::Release);
+            if !DIAG_ON.load(Ordering::Acquire) {
+                set_barrier_hook(false);
+            }
             return;
+        }
+        // No plane on this runtime: nothing to do per frame until the swapchain changes (a new
+        // swapchain may come from another runtime path, so look again then).
+        if HUD_DORMANT.load(Ordering::Acquire) {
+            if hud_planes::swapchain_searched(&pc.searched, swapchain as usize) {
+                if !DIAG_ON.load(Ordering::Acquire) {
+                    set_barrier_hook(false);
+                }
+                return;
+            }
+            HUD_DORMANT.store(false, Ordering::Release);
+            pc.ever_seen = false;
+            pc.ever_active = false;
+            pc.searched = [0; 4];
+            viper::log!("viper-vr[hud]: new swapchain; looking for the HUD plane again");
         }
         if swapchain as usize != pc.last_swapchain || pc.frame.wrapping_sub(pc.last_bb_refresh) >= 120 {
             refresh_backbuffers(pc, swapchain);
         }
         if !HUD_ARMED.load(Ordering::Acquire) {
+            set_barrier_hook(true);
             viper::log!("viper-vr[hud]: HUD layer Auto: looking for the runtime's HUD plane");
             HUD_LAYER_STATE.store(1, Ordering::Release);
             pc.logged_not_found = false;
@@ -2376,10 +2526,14 @@ mod imp {
             return; // this frame's lists were recorded before the hook was armed
         }
         pc.armed_frames = pc.armed_frames.saturating_add(1);
+        hud_planes::note_searched(&mut pc.searched, swapchain as usize);
 
         let bits = CAP_BITS.swap(0, Ordering::AcqRel);
         let seen_bits = SEEN_BITS.swap(0, Ordering::AcqRel);
         let submitted = CAP_SUBMITTED.swap(false, Ordering::AcqRel);
+        if seen_bits != 0 {
+            pc.ever_seen = true;
+        }
         CAP_LIST.store(0, Ordering::Relaxed);
         with_spinlock(&SCAN_LOCK, || *SCAN.0.get() = ScanState::default());
         SCAN_LIST.store(0, Ordering::Relaxed);
@@ -2461,7 +2615,11 @@ mod imp {
             && queue_ok
             && !pc.tex[0].is_null()
             && !pc.tex[1].is_null();
-        match pc.tracker.on_present(captured) {
+        let event = pc.tracker.on_present(captured);
+        if event == PathEvent::Activated {
+            pc.ever_active = true;
+        }
+        match event {
             PathEvent::Activated => viper::log!(
                 "viper-vr[hud]: HUD layer active: eyes get the scene plane ({}x{}), the HUD plane ({}x{}) goes on its own layer",
                 pc.desc[0].width,
@@ -2474,6 +2632,22 @@ mod imp {
                 hud_planes::NO_COMPOSITE_FALLBACK_FRAMES
             ),
             PathEvent::None => {}
+        }
+        let diagnosing = DIAG_FRAMES_LEFT.load(Ordering::Acquire) > 0;
+        if pc.tex[0].is_null()
+            && pc.tex[1].is_null()
+            && hud_planes::should_stop_looking(pc.armed_frames, pc.ever_seen, pc.ever_active, diagnosing)
+        {
+            // The 0.3.9 cost from here on: no scan, no hook on the game's barriers.
+            viper::log!(
+                "viper-vr[hud]: no HUD plane found in {} frames (this runtime composites differently); using the backbuffer path (HUD Panels), stopped looking (barrier hook out)",
+                hud_planes::NO_COMPOSITE_FALLBACK_FRAMES
+            );
+            disarm_capture(pc);
+            HUD_DORMANT.store(true, Ordering::Release);
+            HUD_LAYER_STATE.store(3, Ordering::Release);
+            set_barrier_hook(false);
+            return;
         }
         if !pc.tracker.active()
             && !pc.logged_not_found
@@ -2539,6 +2713,7 @@ mod imp {
             pc.device = core::ptr::null_mut();
         }
         HUD_LAYER_STATE.store(0, Ordering::Release);
+        HUD_DORMANT.store(false, Ordering::Release);
     }
 
     // --- HUD Layer: Diagnose (menu; off by default, runs DIAG_FRAMES then stops itself) ---
@@ -2791,6 +2966,16 @@ mod imp {
 
     /// Patches the diagnose-only draw/copy hooks into the command list vtable (once).
     unsafe fn install_diag_hooks() -> bool {
+        with_spinlock(&DIAG_HOOK_LOCK, || install_diag_hooks_locked())
+    }
+
+    unsafe fn uninstall_diag_hooks() {
+        with_spinlock(&DIAG_HOOK_LOCK, || uninstall_diag_hooks_locked())
+    }
+
+    static DIAG_HOOK_LOCK: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn install_diag_hooks_locked() -> bool {
         if DIAG_DRAW_HOOKS.load(Ordering::Acquire) {
             return true;
         }
@@ -2822,7 +3007,7 @@ mod imp {
         true
     }
 
-    unsafe fn uninstall_diag_hooks() {
+    unsafe fn uninstall_diag_hooks_locked() {
         if !DIAG_DRAW_HOOKS.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -2878,6 +3063,8 @@ mod imp {
         if left == 1 {
             DIAG_ON.store(false, Ordering::Release);
             DIAG_DETAIL.store(false, Ordering::Release);
+            // The draw/copy hooks were only for the Diagnose: out again.
+            uninstall_diag_hooks();
             diag_flush();
             let found = match HUD_LAYER_STATE.load(Ordering::Acquire) {
                 2 => "found the planes",
@@ -5140,6 +5327,7 @@ mod imp {
                     Some(prev) => {
                         ORIG_RESOURCE_BARRIER.store(prev, Ordering::Release);
                         BARRIER_SLOT_ADDR.store(barrier_slot as usize, Ordering::Release);
+                        BARRIER_PATCHED.store(true, Ordering::Release);
                         LIST_VTABLE.store(list_vtable as usize, Ordering::Release);
                     }
                     None => {
@@ -5271,6 +5459,9 @@ mod imp {
             viper::log!("viper-vr[hud-diag] cannot start: no ResourceBarrier hook");
             return false;
         }
+        // Look again (the search may have stopped on this runtime), with the barrier hook in.
+        HUD_DORMANT.store(false, Ordering::Release);
+        unsafe { set_barrier_hook(true) };
         let draws = unsafe { install_diag_hooks() };
         for c in DIAG_COUNTS.iter() {
             c.store(0, Ordering::Relaxed);
@@ -5295,6 +5486,7 @@ mod imp {
     pub fn stop_hud_diagnose() {
         if DIAG_FRAMES_LEFT.swap(0, Ordering::AcqRel) > 0 {
             DIAG_ON.store(false, Ordering::Release);
+            unsafe { uninstall_diag_hooks() };
             viper::log!("viper-vr[hud-diag] stopped from the menu");
         }
     }
@@ -5352,9 +5544,11 @@ mod imp {
             DIAG_FRAMES_LEFT.store(0, Ordering::Release);
             let b_slot = BARRIER_SLOT_ADDR.swap(0, Ordering::AcqRel);
             let b_orig = ORIG_RESOURCE_BARRIER.load(Ordering::Acquire);
-            if b_slot != 0 && b_orig != 0 {
-                let _ = patch_vtable_slot(b_slot as *mut usize, b_orig);
-            }
+            with_spinlock(&BARRIER_PATCH_LOCK, || {
+                if b_slot != 0 && b_orig != 0 && BARRIER_PATCHED.swap(false, Ordering::AcqRel) {
+                    let _ = patch_vtable_slot(b_slot as *mut usize, b_orig);
+                }
+            });
             uninstall_diag_hooks();
             HOOKS_INSTALLED.store(false, Ordering::Release);
 
