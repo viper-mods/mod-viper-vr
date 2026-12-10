@@ -20,8 +20,8 @@ use alloc::string::String;
 
 use crate::opentrack::RawPose;
 use crate::openxr::{
-    xr_session_state_name, XrExtent2Di, XrFovf, XrOffset2Di, XrPosef, XrQuaternionf, XrRect2Di,
-    XrVector3f,
+    xr_session_state_name, XrExtent2Df, XrExtent2Di, XrFovf, XrOffset2Di, XrPosef, XrQuaternionf,
+    XrRect2Di, XrVector3f,
 };
 use viper_rt::math::wrap_angle;
 
@@ -745,6 +745,115 @@ pub fn screen_quad_pose(head: XrPosef, distance_m: f32) -> XrPosef {
     }
 }
 
+/// HUD in View sizes: the horizontal angle (degrees) of the frame the HUD panels are laid out on.
+pub const HUD_SIZE_SMALL_DEG: f32 = 45.0;
+pub const HUD_SIZE_MEDIUM_DEG: f32 = 55.0;
+pub const HUD_SIZE_LARGE_DEG: f32 = 65.0;
+/// Distance (metres) from the eyes to the HUD panels.
+pub const HUD_DISTANCE_M: f32 = 1.5;
+
+/// A part of the game picture that holds HUD, as fractions of the picture (`0..1`, top-left
+/// origin).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudRegion {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// Where GTA VI draws its HUD: help text and tips on the left, the minimap and notifications
+/// bottom left, money / weapon / wanted level top right, subtitles bottom centre. The weapon
+/// wheel and prompts in the middle are already inside the headset view.
+pub const HUD_REGIONS: [HudRegion; 4] = [
+    // Help text and tips (left, upper half).
+    HudRegion { left: 0.0, top: 0.0, right: 0.27, bottom: 0.45 },
+    // Minimap and notifications (bottom left).
+    HudRegion { left: 0.0, top: 0.58, right: 0.25, bottom: 1.0 },
+    // Money, weapon, wanted level (top right).
+    HudRegion { left: 0.75, top: 0.0, right: 1.0, bottom: 0.28 },
+    // Subtitles (bottom centre).
+    HudRegion { left: 0.25, top: 0.82, right: 0.75, bottom: 0.98 },
+];
+
+/// One HUD panel: the part of the copied game picture it shows, its centre relative to the
+/// viewer (`+X` right, `+Y` up, `-Z` ahead) and its size in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudPanel {
+    pub image_rect: XrRect2Di,
+    pub offset: XrVector3f,
+    pub size: XrExtent2Df,
+}
+
+/// Lays the HUD regions of the copied game picture (`frame`, in swapchain pixels) out on a
+/// virtual copy of the picture that covers `hfov_deg` horizontally at `distance_m`, so each part
+/// of the HUD keeps its place in the layout but sits inside the comfortable view. The 3D scene
+/// is unchanged; only these panels are drawn on top of it.
+pub fn hud_panels(frame: XrRect2Di, hfov_deg: f32, distance_m: f32) -> Option<[HudPanel; 4]> {
+    let fw = frame.extent.width;
+    let fh = frame.extent.height;
+    if fw < 16 || fh < 16 {
+        return None;
+    }
+    let d = if distance_m.is_finite() && distance_m > 0.1 { distance_m } else { HUD_DISTANCE_M };
+    let h = if hfov_deg.is_finite() { hfov_deg.clamp(30.0, 90.0) } else { HUD_SIZE_MEDIUM_DEG };
+    let (vw, vh) = screen_quad_size(d, h, fw as f32 / fh as f32);
+    let mut out = [HudPanel {
+        image_rect: XrRect2Di::default(),
+        offset: XrVector3f::default(),
+        size: XrExtent2Df::default(),
+    }; 4];
+    for (panel, r) in out.iter_mut().zip(HUD_REGIONS.iter()) {
+        let x0 = ((r.left.clamp(0.0, 1.0) * fw as f32) as i32).clamp(0, fw - 1);
+        let y0 = ((r.top.clamp(0.0, 1.0) * fh as f32) as i32).clamp(0, fh - 1);
+        let x1 = (libm::ceilf(r.right.clamp(0.0, 1.0) * fw as f32) as i32).clamp(x0 + 1, fw);
+        let y1 = (libm::ceilf(r.bottom.clamp(0.0, 1.0) * fh as f32) as i32).clamp(y0 + 1, fh);
+        // Place and size from the pixels actually shown, so the panel keeps their aspect.
+        let u0 = x0 as f32 / fw as f32;
+        let u1 = x1 as f32 / fw as f32;
+        let v0 = y0 as f32 / fh as f32;
+        let v1 = y1 as f32 / fh as f32;
+        *panel = HudPanel {
+            image_rect: XrRect2Di {
+                offset: XrOffset2Di { x: frame.offset.x + x0, y: frame.offset.y + y0 },
+                extent: XrExtent2Di { width: x1 - x0, height: y1 - y0 },
+            },
+            offset: XrVector3f {
+                x: ((u0 + u1) * 0.5 - 0.5) * vw,
+                y: (0.5 - (v0 + v1) * 0.5) * vh,
+                z: -d,
+            },
+            size: XrExtent2Df { width: (u1 - u0) * vw, height: (v1 - v0) * vh },
+        };
+    }
+    Some(out)
+}
+
+/// Pose of a HUD panel at `offset` in the frame of `base` (the head for Follow Head, the
+/// anchored yaw-only pose for Fixed Ahead). The panel faces the same way as `base`.
+pub fn hud_panel_pose(base: XrPosef, offset: XrVector3f) -> XrPosef {
+    let q = base.orientation;
+    // v' = v + 2w(u x v) + 2(u x (u x v)), u = (q.x, q.y, q.z).
+    let (ux, uy, uz) = (q.x, q.y, q.z);
+    let (vx, vy, vz) = (offset.x, offset.y, offset.z);
+    let (cx, cy, cz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+    let (ccx, ccy, ccz) = (uy * cz - uz * cy, uz * cx - ux * cz, ux * cy - uy * cx);
+    XrPosef {
+        orientation: q,
+        position: XrVector3f {
+            x: base.position.x + vx + 2.0 * (q.w * cx + ccx),
+            y: base.position.y + vy + 2.0 * (q.w * cy + ccy),
+            z: base.position.z + vz + 2.0 * (q.w * cz + ccz),
+        },
+    }
+}
+
+/// The yaw-only anchor for Fixed Ahead HUD placement: at the head, turned only by its yaw.
+pub fn hud_anchor_pose(head: XrPosef) -> XrPosef {
+    let ahead = screen_quad_pose(head, 1.0);
+    XrPosef { orientation: ahead.orientation, position: head.position }
+}
+
 /// Selects the best OpenXR D3D12 swapchain format from `supported` given GTA VI's backbuffer
 /// `DXGI_FORMAT`.
 ///
@@ -897,7 +1006,8 @@ mod imp {
         XrReferenceSpaceCreateInfo, XrSessionBeginInfo, XrSessionCreateInfo, XrSystemGetInfo,
         XrViewLocateInfo, XrViewState, EXT_D3D12_ENABLE, EXT_WIN32_QPC_TIME,
         XR_ERROR_SESSION_RUNNING, XR_EVENT_UNAVAILABLE, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY,
-        XR_NULL_HANDLE, XR_NULL_SYSTEM_ID, XR_REFERENCE_SPACE_TYPE_LOCAL, XR_SESSION_STATE_EXITING,
+        XR_NULL_HANDLE, XR_NULL_SYSTEM_ID, XR_REFERENCE_SPACE_TYPE_LOCAL,
+        XR_REFERENCE_SPACE_TYPE_VIEW, XR_SESSION_STATE_EXITING,
         XR_SESSION_STATE_FOCUSED, XR_SESSION_STATE_IDLE, XR_SESSION_STATE_LOSS_PENDING,
         XR_SESSION_STATE_READY, XR_SESSION_STATE_STOPPING, XR_SESSION_STATE_SYNCHRONIZED,
         XR_SESSION_STATE_UNKNOWN, XR_SESSION_STATE_VISIBLE, XR_SUCCESS,
@@ -1338,6 +1448,12 @@ mod imp {
     static SCREEN_VIEW_ON: AtomicBool = AtomicBool::new(false);
     static SCREEN_HFOV_X100: AtomicU32 = AtomicU32::new(6000);
     static SCREEN_REANCHOR: AtomicBool = AtomicBool::new(false);
+    /// HUD in View: the HUD corners of the game picture as panels inside the comfortable view.
+    static HUD_VIEW_ON: AtomicBool = AtomicBool::new(true);
+    static HUD_HFOV_X100: AtomicU32 = AtomicU32::new(5500);
+    /// HUD placement: `false` = follows the head, `true` = fixed ahead (re-placed by Recenter).
+    static HUD_FIXED: AtomicBool = AtomicBool::new(false);
+    static HUD_REANCHOR: AtomicBool = AtomicBool::new(false);
     static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
     static REINIT_REQUESTED: AtomicBool = AtomicBool::new(false);
     static IN_PRESENT: AtomicBool = AtomicBool::new(false);
@@ -1836,11 +1952,18 @@ mod imp {
         instance: u64,
         session: u64,
         local_space: u64,
+        /// VIEW reference space (head-locked HUD panels); `XR_NULL_HANDLE` if the runtime
+        /// refused it, then the panels are placed from the located head pose instead.
+        view_space: u64,
         eyes: [EyeSwapchain; 2],
         /// Screen View swapchain (backbuffer-sized) and the screen's anchored pose.
         screen: Option<EyeSwapchain>,
         screen_pose: Option<XrPosef>,
         screen_was_on: bool,
+        /// HUD in View: the picture rectangle last copied into the screen swapchain for the HUD
+        /// panels, and the Fixed Ahead anchor.
+        hud_rect: Option<XrRect2Di>,
+        hud_anchor: Option<XrPosef>,
         frame_tracker: AerFrameTracker,
         session_state: i32,
         session_begun: bool,
@@ -2512,6 +2635,18 @@ mod imp {
                 return fail_inst(false, String::from("win32_event_err"));
             }
 
+            // 8b. VIEW reference space for head-locked HUD panels (optional).
+            let view_ci = XrReferenceSpaceCreateInfo {
+                ty: XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
+                next: core::ptr::null(),
+                reference_space_type: XR_REFERENCE_SPACE_TYPE_VIEW,
+                pose_in_reference_space: XrPosef::IDENTITY,
+            };
+            let mut view_space: u64 = XR_NULL_HANDLE;
+            if pfn_create_ref_space(session, &view_ci, &mut view_space) < 0 {
+                view_space = XR_NULL_HANDLE;
+            }
+
             EYE_WIDTH.store(eye_w, Ordering::Release);
             EYE_HEIGHT.store(eye_h, Ordering::Release);
             STAGE_BITS.fetch_or(STAGE_SWAPCHAIN_OK, Ordering::Release);
@@ -2533,10 +2668,13 @@ mod imp {
                 instance,
                 session,
                 local_space,
+                view_space,
                 eyes: [left_eye, right_eye],
                 screen,
                 screen_pose: None,
                 screen_was_on: false,
+                hud_rect: None,
+                hud_anchor: None,
                 frame_tracker: AerFrameTracker::new(),
                 session_state: XR_SESSION_STATE_IDLE,
                 session_begun: false,
@@ -2656,6 +2794,7 @@ mod imp {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         unsafe fn copy_backbuffer_to_eyes(
             &mut self,
             queue: *mut c_void,
@@ -2664,6 +2803,7 @@ mod imp {
             use_stereo_convergence: bool,
             ipd_mm: u32,
             depth_scale: f32,
+            hud_target: Option<(*mut c_void, u32, u32)>,
         ) -> bool {
             if targets.is_empty() || backbuffer.is_null() {
                 return false;
@@ -2704,7 +2844,7 @@ mod imp {
                     state_before: 0,
                     state_after: 0,
                 },
-            }; 3];
+            }; 4];
             let mut post_barriers = pre_barriers;
             let mut b_count = 0usize;
 
@@ -2806,6 +2946,27 @@ mod imp {
                 return false;
             }
 
+            // HUD in View: the whole picture into the screen swapchain, in the same list, so the
+            // HUD panels cost one more copy and no extra GPU wait.
+            let hud_op = hud_target
+                .filter(|&(tex, _, _)| !tex.is_null())
+                .and_then(|(tex, w, h)| compute_copy_region(src_w, src_h, w, h).map(|r| (tex, r)));
+            if let Some((tex, _)) = hud_op {
+                pre_barriers[b_count].transition = D3D12ResourceTransitionBarrier {
+                    resource: tex,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    state_after: D3D12_RESOURCE_STATE_COPY_DEST,
+                };
+                post_barriers[b_count].transition = D3D12ResourceTransitionBarrier {
+                    resource: tex,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_COPY_DEST,
+                    state_after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                };
+                b_count += 1;
+            }
+
             cmd_list_resource_barriers(self.cmd_list, &pre_barriers[..b_count]);
 
             let src_loc = D3D12TextureCopyLocation {
@@ -2833,6 +2994,31 @@ mod imp {
                 );
                 self.eyes[eye_idx].last_image_rect = sub_rect;
                 self.eyes[eye_idx].last_true_fov = layer_fov;
+            }
+            self.hud_rect = None;
+            if let Some((tex, region)) = hud_op {
+                let dst_loc = D3D12TextureCopyLocation {
+                    resource: tex,
+                    type_: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    _pad0: 0,
+                    subresource_index: 0,
+                    _union_pad: [0; 7],
+                };
+                cmd_list_copy_texture_region(
+                    self.cmd_list,
+                    &dst_loc,
+                    region.dst_x,
+                    region.dst_y,
+                    &src_loc,
+                    &region.src_box,
+                );
+                self.hud_rect = Some(XrRect2Di {
+                    offset: XrOffset2Di { x: region.dst_x as i32, y: region.dst_y as i32 },
+                    extent: XrExtent2Di {
+                        width: (region.src_box.right - region.src_box.left) as i32,
+                        height: (region.src_box.bottom - region.src_box.top) as i32,
+                    },
+                });
             }
 
             cmd_list_resource_barriers(self.cmd_list, &post_barriers[..b_count]);
@@ -3047,6 +3233,29 @@ mod imp {
                             }
                         }
 
+                        // HUD in View: borrow the Screen View swapchain (unused while the
+                        // screen is down) for a copy of the whole picture.
+                        let mut hud_img: Option<(u64, *mut c_void, u32, u32)> = None;
+                        if HUD_VIEW_ON.load(Ordering::Acquire) && acq_count > 0 {
+                            if let Some(sc) = self.screen.as_ref() {
+                                let (h, w, ht) = (sc.handle, sc.width, sc.height);
+                                let mut idx: u32 = 0;
+                                if (self.pfn_acquire_image)(h, &acq_info, &mut idx) >= 0 {
+                                    if (self.pfn_wait_image)(h, &wait_img_info) >= 0 {
+                                        let tex = sc
+                                            .images
+                                            .get(idx as usize)
+                                            .copied()
+                                            .unwrap_or(core::ptr::null_mut());
+                                        hud_img = Some((h, tex, w, ht));
+                                    } else {
+                                        let _ = (self.pfn_release_image)(h, &rel_info);
+                                        self.hud_rect = None;
+                                    }
+                                }
+                            }
+                        }
+
                         let copied = self.copy_backbuffer_to_eyes(
                             queue,
                             backbuffer,
@@ -3054,7 +3263,14 @@ mod imp {
                             use_convergence,
                             ipd_mm,
                             depth_scale,
+                            hud_img.map(|(_, tex, w, h)| (tex, w, h)),
                         );
+                        if let Some((h, _, _, _)) = hud_img {
+                            let _ = (self.pfn_release_image)(h, &rel_info);
+                            if !copied {
+                                self.hud_rect = None;
+                            }
+                        }
 
                         for &(eye_idx, _) in &acquired[..acq_count] {
                             let _ = (self.pfn_release_image)(self.eyes[eye_idx].handle, &rel_info);
@@ -3107,14 +3323,20 @@ mod imp {
                         view_count: 2,
                         views: proj_views.as_ptr(),
                     };
-                    let layer_ptrs: [*const c_void; 1] =
-                        [(&proj_layer as *const XrCompositionLayerProjection).cast()];
+                    let mut layer_ptrs: [*const c_void; 5] = [core::ptr::null(); 5];
+                    layer_ptrs[0] = (&proj_layer as *const XrCompositionLayerProjection).cast();
+                    let mut layer_count = 1usize;
+                    let hud_quads = self.hud_quads(&views);
+                    for quad in hud_quads.iter().flatten() {
+                        layer_ptrs[layer_count] = (quad as *const XrCompositionLayerQuad).cast();
+                        layer_count += 1;
+                    }
                     let end_info = XrFrameEndInfo {
                         ty: XR_TYPE_FRAME_END_INFO,
                         next: core::ptr::null(),
                         display_time: frame_state.predicted_display_time,
                         environment_blend_mode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-                        layer_count: 1,
+                        layer_count: layer_count as u32,
                         layers: layer_ptrs.as_ptr(),
                     };
                     let end_res = (self.pfn_end_frame)(self.session, &end_info);
@@ -3148,6 +3370,62 @@ mod imp {
             }
 
             FrameResult::Submitted
+        }
+
+        /// HUD in View: the quad layers that show the HUD parts of the last copied picture
+        /// inside the comfortable view, head-locked (VIEW space) or fixed ahead (LOCAL space).
+        fn hud_quads(&mut self, views: &[XrView; 2]) -> [Option<XrCompositionLayerQuad>; 4] {
+            let mut out = [None; 4];
+            let fixed = HUD_FIXED.load(Ordering::Relaxed);
+            let reanchor = HUD_REANCHOR.swap(false, Ordering::AcqRel);
+            if !HUD_VIEW_ON.load(Ordering::Acquire) {
+                self.hud_anchor = None;
+                return out;
+            }
+            let (Some(rect), Some(sc)) = (self.hud_rect, self.screen.as_ref()) else {
+                return out;
+            };
+            let hfov = (HUD_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
+            let Some(panels) = hud_panels(rect, hfov, HUD_DISTANCE_M) else {
+                return out;
+            };
+            let head = center_eye_pose(&[views[0].pose, views[1].pose]);
+            let (space, base) = if fixed {
+                if reanchor || self.hud_anchor.is_none() {
+                    self.hud_anchor = head.map(hud_anchor_pose);
+                }
+                match self.hud_anchor {
+                    Some(a) => (self.local_space, a),
+                    None => return out,
+                }
+            } else {
+                self.hud_anchor = None;
+                if self.view_space != XR_NULL_HANDLE {
+                    (self.view_space, XrPosef::IDENTITY)
+                } else {
+                    match head {
+                        Some(h) => (self.local_space, h),
+                        None => return out,
+                    }
+                }
+            };
+            for (slot, p) in out.iter_mut().zip(panels.iter()) {
+                *slot = Some(XrCompositionLayerQuad {
+                    ty: XR_TYPE_COMPOSITION_LAYER_QUAD,
+                    next: core::ptr::null(),
+                    layer_flags: 0,
+                    space,
+                    eye_visibility: XR_EYE_VISIBILITY_BOTH,
+                    sub_image: XrSwapchainSubImage {
+                        swapchain: sc.handle,
+                        image_rect: p.image_rect,
+                        image_array_index: 0,
+                    },
+                    pose: hud_panel_pose(base, p.offset),
+                    size: p.size,
+                });
+            }
+            out
         }
 
         /// Copies the whole backbuffer into the Screen View swapchain and submits it as one flat
@@ -3349,6 +3627,10 @@ mod imp {
                     eye.handle = XR_NULL_HANDLE;
                 }
                 eye.images.clear();
+            }
+            if self.view_space != XR_NULL_HANDLE {
+                let _ = (self.pfn_destroy_space)(self.view_space);
+                self.view_space = XR_NULL_HANDLE;
             }
             if self.local_space != XR_NULL_HANDLE {
                 let _ = (self.pfn_destroy_space)(self.local_space);
@@ -3675,9 +3957,23 @@ mod imp {
         SCREEN_VIEW_ON.store(on, Ordering::Release);
     }
 
-    /// Re-places the Screen View screen straight ahead of the current head direction.
+    /// Re-places the Screen View screen (and the Fixed Ahead HUD) straight ahead of the current
+    /// head direction.
     pub fn reanchor_screen() {
         SCREEN_REANCHOR.store(true, Ordering::Release);
+        HUD_REANCHOR.store(true, Ordering::Release);
+    }
+
+    /// HUD in View on/off, the angle of the frame its panels are laid out on (horizontal
+    /// degrees) and whether the panels stay fixed ahead (`true`) or follow the head.
+    pub fn set_hud_view(on: bool, hfov_deg: f32, fixed_ahead: bool) {
+        let h = if hfov_deg.is_finite() { hfov_deg.clamp(30.0, 90.0) } else { HUD_SIZE_MEDIUM_DEG };
+        HUD_HFOV_X100.store((h * 100.0 + 0.5) as u32, Ordering::Relaxed);
+        if fixed_ahead && !HUD_FIXED.load(Ordering::Relaxed) {
+            HUD_REANCHOR.store(true, Ordering::Release);
+        }
+        HUD_FIXED.store(fixed_ahead, Ordering::Relaxed);
+        HUD_VIEW_ON.store(on, Ordering::Release);
     }
 
     pub fn reset_look_delta() {
@@ -3839,6 +4135,8 @@ mod imp {
 
     pub fn reanchor_screen() {}
 
+    pub fn set_hud_view(_on: bool, _hfov_deg: f32, _fixed_ahead: bool) {}
+
     pub fn inject_external_look_pose(_yaw_rad: f32, _pitch_rad: f32, _sensitivity: f32) {}
 
     pub fn aer_next_eye_right() -> bool {
@@ -3866,6 +4164,6 @@ pub use imp::{
     aer_next_eye_right, has_fatal_xr_error, inject_external_look_pose, install_hooks,
     latest_pose_sample, poll_release_native_fp_key, reanchor_screen, request_reinit,
     reset_look_delta, set_active, set_anti_blur_mode, set_image_mapping,
-    set_native_look, set_native_look_invert, set_screen_view, set_stereo_depth, shutdown, snapshot,
+    set_hud_view, set_native_look, set_native_look_invert, set_screen_view, set_stereo_depth, shutdown, snapshot,
     tap_native_fp_key,
 };

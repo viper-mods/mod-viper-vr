@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.9
+
+- **HUD in View.** In normal play (not Screen View) the minimap, notifications, help text and
+  tips, money / weapon / wanted level and subtitles are now shown as panels inside your view, so
+  you no longer have to look at the edges of the picture (where the headset could not show them).
+  The 3D scene keeps its True Size; the panels are copies of those parts of the game picture,
+  laid out like the game's own HUD but closer to the centre. The weapon wheel is in the middle
+  of the picture and was already visible. New menu rows: **HUD in View** (on by default),
+  **HUD Size** (Small 45°, Medium 55°, Large 65° wide; larger is easier to read) and
+  **HUD Placement** (Follow Head, or Fixed Ahead, which Recenter moves to where you look).
+  Screen View is unchanged.
+- Head Camera on Bikes is unchanged.
+- Thanks to bobinson for the report. LarpCity VR (larp-vr by egalitechnology,
+  GPL-3.0-or-later) draws the HUD separately from the scene inside its own D3D12 layer; this
+  mod only sees the finished picture, so it shows the HUD parts of that picture as panels
+  instead. Ideas only; no code was copied.
+
 ## v0.3.8
 
 - **Head camera on scooters and motorbikes.** In first person on a scooter, motorbike, bicycle,

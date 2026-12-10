@@ -69,7 +69,7 @@ viper::register!(register);
 
 // --- Constants & bounds ----------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.3.8";
+const MOD_VERSION: &str = "0.3.9";
 
 static VR_SHARP_XML: &[u8] = include_bytes!("vr_sharp.xml");
 const VR_SHARP_MODIFIER_NAME: &str = "viper_vr_sharp";
@@ -156,6 +156,9 @@ const K_SCREEN_SIZE: &str = "vr.screen_size";
 const K_MENU_ON_SCREEN: &str = "vr.menu_on_screen";
 const K_OPEN_SEAT_HEAD: &str = "vr.open_seat_head";
 const K_OPEN_SEAT_TRIM: &str = "vr.open_seat_trim";
+const K_HUD_VIEW: &str = "vr.hud_view";
+const K_HUD_SIZE: &str = "vr.hud_size";
+const K_HUD_PLACEMENT: &str = "vr.hud_placement";
 
 // --- Configuration ---------------------------------------------------------------------------------
 
@@ -377,6 +380,100 @@ impl ScreenSize {
     }
 }
 
+/// Size of the frame the HUD in View panels are laid out on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum HudSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl HudSize {
+    fn label(self) -> &'static str {
+        match self {
+            HudSize::Small => "Small",
+            HudSize::Medium => "Medium",
+            HudSize::Large => "Large",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            HudSize::Small => "small",
+            HudSize::Medium => "medium",
+            HudSize::Large => "large",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "small" => Some(HudSize::Small),
+            "medium" => Some(HudSize::Medium),
+            "large" => Some(HudSize::Large),
+            _ => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            HudSize::Small => HudSize::Medium,
+            HudSize::Medium => HudSize::Large,
+            HudSize::Large => HudSize::Small,
+        }
+    }
+
+    /// Horizontal angle (degrees) of the frame the HUD panels sit on.
+    fn hfov_deg(self) -> f32 {
+        match self {
+            HudSize::Small => vr_d3d12::HUD_SIZE_SMALL_DEG,
+            HudSize::Medium => vr_d3d12::HUD_SIZE_MEDIUM_DEG,
+            HudSize::Large => vr_d3d12::HUD_SIZE_LARGE_DEG,
+        }
+    }
+}
+
+/// Where the HUD in View panels stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum HudPlacement {
+    /// Locked to the head: always in the same place in the view.
+    #[default]
+    FollowHead,
+    /// Fixed straight ahead (where you faced when it was turned on or at the last Recenter).
+    FixedAhead,
+}
+
+impl HudPlacement {
+    fn label(self) -> &'static str {
+        match self {
+            HudPlacement::FollowHead => "Follow Head",
+            HudPlacement::FixedAhead => "Fixed Ahead",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            HudPlacement::FollowHead => "follow_head",
+            HudPlacement::FixedAhead => "fixed_ahead",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "follow_head" => Some(HudPlacement::FollowHead),
+            "fixed_ahead" => Some(HudPlacement::FixedAhead),
+            _ => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            HudPlacement::FollowHead => HudPlacement::FixedAhead,
+            HudPlacement::FixedAhead => HudPlacement::FollowHead,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum TrackingSource {
     #[default]
@@ -517,6 +614,10 @@ struct VrConfig {
     open_seat_head: bool,
     /// Eye-height trim (metres) for `open_seat_head`.
     open_seat_trim: f32,
+    /// HUD in View: the HUD corners of the picture shown as panels inside the comfortable view.
+    hud_view: bool,
+    hud_size: HudSize,
+    hud_placement: HudPlacement,
 }
 
 impl Default for VrConfig {
@@ -548,6 +649,9 @@ impl Default for VrConfig {
             menu_on_screen: true,
             open_seat_head: true,
             open_seat_trim: 0.0,
+            hud_view: true,
+            hud_size: HudSize::Medium,
+            hud_placement: HudPlacement::FollowHead,
         }
     }
 }
@@ -699,6 +803,15 @@ impl VrConfig {
         if let Some(v) = store.get_f64(K_OPEN_SEAT_TRIM) {
             self.open_seat_trim = v as f32;
         }
+        if let Some(v) = store.get_bool(K_HUD_VIEW) {
+            self.hud_view = v;
+        }
+        if let Some(v) = store.get(K_HUD_SIZE).as_deref().and_then(HudSize::parse) {
+            self.hud_size = v;
+        }
+        if let Some(v) = store.get(K_HUD_PLACEMENT).as_deref().and_then(HudPlacement::parse) {
+            self.hud_placement = v;
+        }
         *self = self.clamped();
     }
 
@@ -741,6 +854,9 @@ impl VrConfig {
         let _ = store.set(K_MENU_ON_SCREEN, if self.menu_on_screen { "true" } else { "false" });
         let _ = store.set(K_OPEN_SEAT_HEAD, if self.open_seat_head { "true" } else { "false" });
         let _ = store.set(K_OPEN_SEAT_TRIM, format!("{:.2}", self.open_seat_trim));
+        let _ = store.set(K_HUD_VIEW, if self.hud_view { "true" } else { "false" });
+        let _ = store.set(K_HUD_SIZE, self.hud_size.as_str());
+        let _ = store.set(K_HUD_PLACEMENT, self.hud_placement.as_str());
     }
 
     /// Half-IPD in metres scaled by `depth_scale` (for AER left/right eye offset).
@@ -845,7 +961,7 @@ type Shared = Rc<RefCell<VrState>>;
 #[cfg_attr(test, allow(dead_code))]
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "VIper VR v0.3.8: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
+        "VIper VR v0.3.9: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
     );
 
     let shared: Shared = Rc::new(RefCell::new(VrState::default()));
@@ -1439,11 +1555,21 @@ fn screen_view_wanted(st: &VrState) -> bool {
     st.config.enabled && (st.screen_view_on || (st.menu_open && st.config.menu_on_screen))
 }
 
+/// Whether the HUD in View panels should be drawn in normal play (Screen View hides them).
+fn hud_view_wanted(cfg: &VrConfig) -> bool {
+    cfg.enabled && cfg.hud_view
+}
+
 /// Pushes the Screen View state and the True Size image mapping to the compositor.
 fn sync_screen_view(shared: &Shared) {
     let st = shared.borrow();
     let cfg = st.config;
     vr_d3d12::set_screen_view(screen_view_wanted(&st), cfg.screen_size.hfov_deg());
+    vr_d3d12::set_hud_view(
+        hud_view_wanted(&cfg),
+        cfg.hud_size.hfov_deg(),
+        cfg.hud_placement == HudPlacement::FixedAhead,
+    );
     // True Size only in live play: cutscenes, death and the vehicle yield keep filling the view.
     let game_vfov = if st.paused_reason != PauseReason::None {
         0.0
@@ -2252,6 +2378,14 @@ impl VrMenu {
             Row::action("Bike Eye Height")
                 .detail(format!("{:+.2} m", cfg.open_seat_trim))
                 .description("Fine-tune the rider eye height for Head Camera on Bikes (-0.10 to +0.10 m)."),
+            Row::toggle("HUD in View", cfg.hud_view)
+                .description("Show the minimap, notifications, help text, money/weapon and subtitles as panels inside your view, so you don't have to look at the edges of the picture. The 3D scene keeps its size."),
+            Row::action("HUD Size")
+                .detail(cfg.hud_size.label())
+                .description("How far the HUD panels sit from the centre of your view: Small 45°, Medium 55°, Large 65° wide. Larger is easier to read, smaller is easier to see without moving your eyes."),
+            Row::action("HUD Placement")
+                .detail(cfg.hud_placement.label())
+                .description("Follow Head keeps the HUD in the same place in your view. Fixed Ahead leaves it straight ahead (Recenter moves it to where you look)."),
         ];
         Page::new(PAGE_MAIN, format!("VIper VR v{MOD_VERSION}"), rows)
     }
@@ -2496,6 +2630,10 @@ impl MenuHandler for VrMenu {
                     self.update_config(g, menu, |c| c.menu_on_screen = on);
                     sync_screen_view(&self.shared);
                 }
+                27 => {
+                    self.update_config(g, menu, |c| c.hud_view = on);
+                    sync_screen_view(&self.shared);
+                }
                 25 => {
                     self.update_config(g, menu, |c| c.open_seat_head = on);
                     if !on {
@@ -2640,6 +2778,14 @@ impl MenuHandler for VrMenu {
                     sync_screen_view(&self.shared);
                 }
                 26 => self.update_config(g, menu, |c| c.open_seat_trim = c.next_open_seat_trim()),
+                28 => {
+                    self.update_config(g, menu, |c| c.hud_size = c.hud_size.next());
+                    sync_screen_view(&self.shared);
+                }
+                29 => {
+                    self.update_config(g, menu, |c| c.hud_placement = c.hud_placement.next());
+                    sync_screen_view(&self.shared);
+                }
                 _ => {}
             },
             MenuEvent::Selected {
@@ -2898,6 +3044,185 @@ mod tests {
         assert!(approx(p.orientation.x, 0.0, 1e-6) && approx(p.orientation.z, 0.0, 1e-6));
         assert!(approx(p.orientation.y, (yaw / 2.0).sin(), 1e-4));
         assert!(approx(p.orientation.w, (yaw / 2.0).cos(), 1e-4));
+    }
+
+    // --- 0.3.9: HUD in View ------------------------------------------------------------------
+
+    /// Angle (degrees) from straight ahead of a point at `(x, y, z)` (viewer at the origin).
+    fn off_axis_deg(x: f32, y: f32, z: f32) -> f32 {
+        ((x * x + y * y).sqrt()).atan2(-z).to_degrees()
+    }
+
+    #[test]
+    fn hud_panels_stay_inside_the_comfortable_view() {
+        use crate::openxr::{XrExtent2Di, XrOffset2Di, XrRect2Di};
+        use crate::vr_d3d12::{hud_panels, true_size_fov, HUD_DISTANCE_M, HUD_REGIONS};
+
+        let frame = XrRect2Di {
+            offset: XrOffset2Di { x: 0, y: 0 },
+            extent: XrExtent2Di { width: 2560, height: 1440 },
+        };
+        // What the player saw before: the True Size picture at a 59° vertical game FOV puts the
+        // picture's corners about 50° off centre, at the edge of the lens or outside the view.
+        let ts = true_size_fov(59.0, 1440, 2560, 1440).unwrap();
+        let corner_before = off_axis_deg(ts.angle_right.tan(), ts.angle_up.tan(), -1.0);
+        assert!(corner_before > 48.0, "{corner_before}");
+
+        for (hfov, max_corner) in [(45.0f32, 26.0f32), (55.0, 31.0), (65.0, 37.0)] {
+            let panels = hud_panels(frame, hfov, HUD_DISTANCE_M).unwrap();
+            let half_w = HUD_DISTANCE_M * (hfov.to_radians() * 0.5).tan();
+            let half_h = half_w * 1440.0 / 2560.0;
+            for p in &panels {
+                let r = p.image_rect;
+                // Inside the copied picture, never empty.
+                assert!(r.offset.x >= 0 && r.offset.y >= 0);
+                assert!(r.extent.width > 0 && r.extent.height > 0);
+                assert!(r.offset.x + r.extent.width <= 2560 && r.offset.y + r.extent.height <= 1440);
+                // Square pixels: the panel keeps the aspect of the pixels it shows.
+                let px_aspect = r.extent.width as f32 / r.extent.height as f32;
+                assert!(approx(p.size.width / p.size.height, px_aspect, 1e-3), "{p:?}");
+                // Inside the HUD frame, at the HUD distance, facing the viewer.
+                assert!(approx(p.offset.z, -HUD_DISTANCE_M, 1e-6));
+                assert!(p.offset.x.abs() + p.size.width * 0.5 <= half_w + 1e-4, "{p:?}");
+                assert!(p.offset.y.abs() + p.size.height * 0.5 <= half_h + 1e-4, "{p:?}");
+                // Every panel corner is well inside the view (vs ~50° before).
+                for sx in [-0.5f32, 0.5] {
+                    for sy in [-0.5f32, 0.5] {
+                        let a = off_axis_deg(
+                            p.offset.x + sx * p.size.width,
+                            p.offset.y + sy * p.size.height,
+                            p.offset.z,
+                        );
+                        assert!(a <= max_corner, "{hfov}°: corner {a}° {p:?}");
+                    }
+                }
+            }
+            // Each HUD part keeps its side: tips/minimap left, money right, subtitles low centre.
+            assert!(panels[0].offset.x < 0.0 && panels[0].offset.y > 0.0);
+            assert!(panels[1].offset.x < 0.0 && panels[1].offset.y < 0.0);
+            assert!(panels[2].offset.x > 0.0 && panels[2].offset.y > 0.0);
+            assert!(panels[3].offset.x.abs() < 1e-3 && panels[3].offset.y < 0.0);
+            // The left panels touch the left edge of the frame, the right one the right edge.
+            assert!(approx(panels[0].offset.x - panels[0].size.width * 0.5, -half_w, 1e-3));
+            assert!(approx(panels[2].offset.x + panels[2].size.width * 0.5, half_w, 1e-3));
+        }
+
+        // The pixel rectangles follow the regions (minimap region: left quarter, lower part).
+        let panels = hud_panels(frame, 55.0, HUD_DISTANCE_M).unwrap();
+        let mm = panels[1].image_rect;
+        assert_eq!((mm.offset.x, mm.extent.width), (0, 640));
+        assert_eq!(mm.offset.y + mm.extent.height, 1440);
+        assert_eq!(HUD_REGIONS.len(), panels.len());
+
+        // Bigger setting = bigger, further-out panels.
+        let small = hud_panels(frame, 45.0, HUD_DISTANCE_M).unwrap();
+        let large = hud_panels(frame, 65.0, HUD_DISTANCE_M).unwrap();
+        assert!(large[1].size.width > small[1].size.width);
+        assert!(large[1].offset.x < small[1].offset.x);
+    }
+
+    #[test]
+    fn hud_panels_follow_frame_offset_and_reject_bad_input() {
+        use crate::openxr::{XrExtent2Di, XrOffset2Di, XrRect2Di};
+        use crate::vr_d3d12::{hud_panels, HUD_DISTANCE_M};
+
+        let at = |x: i32, y: i32, w: i32, h: i32| XrRect2Di {
+            offset: XrOffset2Di { x, y },
+            extent: XrExtent2Di { width: w, height: h },
+        };
+        // A picture copied with an offset (backbuffer smaller than the swapchain).
+        let base = hud_panels(at(0, 0, 1920, 1080), 55.0, HUD_DISTANCE_M).unwrap();
+        let moved = hud_panels(at(100, 60, 1920, 1080), 55.0, HUD_DISTANCE_M).unwrap();
+        for (a, b) in base.iter().zip(moved.iter()) {
+            assert_eq!(b.image_rect.offset.x, a.image_rect.offset.x + 100);
+            assert_eq!(b.image_rect.offset.y, a.image_rect.offset.y + 60);
+            assert_eq!(a.image_rect.extent, b.image_rect.extent);
+            assert_eq!(a.offset, b.offset);
+            assert!(b.image_rect.offset.x + b.image_rect.extent.width <= 100 + 1920);
+            assert!(b.image_rect.offset.y + b.image_rect.extent.height <= 60 + 1080);
+        }
+        // Ultrawide picture: panels still inside the frame and the requested angle.
+        let uw = hud_panels(at(0, 0, 3440, 1440), 55.0, HUD_DISTANCE_M).unwrap();
+        let half_w = HUD_DISTANCE_M * 27.5f32.to_radians().tan();
+        assert!(uw.iter().all(|p| p.offset.x.abs() + p.size.width * 0.5 <= half_w + 1e-4));
+        // Nothing to show, or nonsense input.
+        assert!(hud_panels(at(0, 0, 0, 1080), 55.0, HUD_DISTANCE_M).is_none());
+        assert!(hud_panels(at(0, 0, 8, 8), 55.0, HUD_DISTANCE_M).is_none());
+        let nan = hud_panels(at(0, 0, 1920, 1080), f32::NAN, f32::NAN).unwrap();
+        assert!(nan.iter().all(|p| p.size.width.is_finite() && p.offset.z < -0.1));
+        assert_eq!(nan, base, "NaN falls back to Medium at the default distance");
+    }
+
+    #[test]
+    fn hud_panel_pose_follows_the_base_and_anchor_is_upright() {
+        use crate::openxr::{XrPosef, XrQuaternionf, XrVector3f};
+        use crate::vr_d3d12::{hud_anchor_pose, hud_panel_pose};
+
+        let off = XrVector3f { x: -0.4, y: 0.2, z: -1.5 };
+        // VIEW space (identity base): the panel sits exactly at its offset.
+        let p = hud_panel_pose(XrPosef::IDENTITY, off);
+        assert_eq!(p.position, off);
+        assert_eq!(p.orientation, XrQuaternionf::IDENTITY);
+
+        // Base turned 90° left (+Y) at (1, 1.6, 2): ahead (-Z) becomes -X, left (-X) becomes +Z.
+        let h = core::f32::consts::FRAC_PI_4;
+        let q = XrQuaternionf { x: 0.0, y: h.sin(), z: 0.0, w: h.cos() };
+        let base = XrPosef { orientation: q, position: XrVector3f { x: 1.0, y: 1.6, z: 2.0 } };
+        let p = hud_panel_pose(base, off);
+        assert!(approx(p.position.x, 1.0 - 1.5, 1e-5), "{:?}", p.position);
+        assert!(approx(p.position.y, 1.6 + 0.2, 1e-5));
+        assert!(approx(p.position.z, 2.0 + 0.4, 1e-5), "{:?}", p.position);
+        assert_eq!(p.orientation, q);
+        // Rotation keeps the distance from the base.
+        let d = |v: XrVector3f| (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+        let rel = XrVector3f {
+            x: p.position.x - 1.0,
+            y: p.position.y - 1.6,
+            z: p.position.z - 2.0,
+        };
+        assert!(approx(d(rel), d(off), 1e-5));
+
+        // Fixed Ahead anchor: at the head, turned only by its yaw (pitch/roll dropped).
+        let pitch = -25f32.to_radians();
+        let head = XrPosef {
+            orientation: XrQuaternionf {
+                w: h.cos() * (pitch / 2.0).cos(),
+                x: h.cos() * (pitch / 2.0).sin(),
+                y: h.sin() * (pitch / 2.0).cos(),
+                z: -h.sin() * (pitch / 2.0).sin(),
+            },
+            position: XrVector3f { x: 0.3, y: 1.7, z: -0.2 },
+        };
+        let a = hud_anchor_pose(head);
+        assert_eq!(a.position, head.position);
+        assert!(approx(a.orientation.x, 0.0, 1e-6) && approx(a.orientation.z, 0.0, 1e-6));
+        assert!(approx(a.orientation.y, h.sin(), 1e-4) && approx(a.orientation.w, h.cos(), 1e-4));
+    }
+
+    #[test]
+    fn hud_view_settings_parse_cycle_and_defaults() {
+        let def = VrConfig::default();
+        assert!(def.hud_view, "HUD in View is on by default");
+        assert_eq!(def.hud_size, HudSize::Medium);
+        assert_eq!(def.hud_placement, HudPlacement::FollowHead);
+        for sz in [HudSize::Small, HudSize::Medium, HudSize::Large] {
+            assert_eq!(HudSize::parse(sz.as_str()), Some(sz));
+            assert_eq!(sz.next().next().next(), sz);
+        }
+        for pl in [HudPlacement::FollowHead, HudPlacement::FixedAhead] {
+            assert_eq!(HudPlacement::parse(pl.as_str()), Some(pl));
+            assert_eq!(pl.next().next(), pl);
+        }
+        assert_eq!(HudSize::parse("huge"), None);
+        assert!(HudSize::Small.hfov_deg() < HudSize::Medium.hfov_deg());
+        assert!(HudSize::Medium.hfov_deg() < HudSize::Large.hfov_deg());
+        let mut cfg = def;
+        assert!(hud_view_wanted(&cfg));
+        cfg.hud_view = false;
+        assert!(!hud_view_wanted(&cfg));
+        cfg.hud_view = true;
+        cfg.enabled = false;
+        assert!(!hud_view_wanted(&cfg));
     }
 
     #[test]
@@ -4023,7 +4348,7 @@ mod tests {
             shared: Rc::new(RefCell::new(VrState::default())),
         };
         let main = menu.main_page(0);
-        assert_eq!(main.rows.len(), 27);
+        assert_eq!(main.rows.len(), 30);
 
         // Invert Pitch / Invert Yaw default OFF and flip only their own axis.
         assert!(!def.invert_pitch && !def.invert_yaw);
