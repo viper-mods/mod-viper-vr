@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<timecycle_modifier_data version="1.000000">
+  <!-- VIper VR Anti-Blur: disables motion blur, DoF, vignette, and chromatic aberration -->
+  <modifier name="viper_vr_sharp" description="" groupApplyTag="final" localApplyIndex="0" userFlags="0">
+    <postfx_motionblurlength>0.000000 0.000000</postfx_motionblurlength>
+    <postfx_motionblur_strength_scale>0.000000 0.000000</postfx_motionblur_strength_scale>
+    <postfx_dof_override_fnumber_blend>1.000000 0.000000</postfx_dof_override_fnumber_blend>
+    <postfx_dof_fnumber>64.000000 0.000000</postfx_dof_fnumber>
+    <postfx_dof_max_plane_coc>0.000000 0.000000</postfx_dof_max_plane_coc>
+    <postfx_dof_max_plane_start_dist>0.000000 0.000000</postfx_dof_max_plane_start_dist>
+    <postfx_dof_max_plane_end_dist>10000.000000 0.000000</postfx_dof_max_plane_end_dist>
+    <postfx_ptfx_dof>0.000000 0.000000</postfx_ptfx_dof>
+    <postfx_vignette_intensity>0.000000 0.000000</postfx_vignette_intensity>
+    <chrom_aberration_coeff>0.000000 0.000000</chrom_aberration_coeff>
+    <chrom_aberration_coeff2>0.000000 0.000000</chrom_aberration_coeff2>
+  </modifier>
+</timecycle_modifier_data>

@@ -1,0 +1,29 @@
+[package]
+name = "viper_vr"
+description = "VIper VR: true full-headset native D3D12 OpenXR VR rendering (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback."
+version = "0.3.5"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A mod is its own workspace: it is always built for x86_64-pc-windows-msvc (see .cargo/config.toml).
+[workspace]
+
+[lib]
+name = "viper_vr"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { git = "https://github.com/viper-community/viper", rev = "5b7217a2b0ff63ae8fddbaade1e9dc562175b8ec" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "5b7217a2b0ff63ae8fddbaade1e9dc562175b8ec" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
