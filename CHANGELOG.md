@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.3.10
+
+- **The HUD panels no longer cover your view.** In 0.3.9 the four HUD panels were always on, even
+  when the game had faded its HUD out, and each one was a solid copy of that part of the picture
+  (scene and all), so they hid a large part of the view. The new menu row **HUD Panels** replaces
+  **HUD in View**:
+  - **Peek** (default): the panels show for 6 seconds when you ask the game for its HUD with its
+    own show-HUD button (D-pad Down, `INPUT_HUD_SPECIAL`), or press the new `hud_peek` action
+    (unbound; bind it in Key Bindings). The rest of the time the view is clear.
+  - **Always**: the 0.3.9 behaviour.
+  - **Off**: no panels.
+  The 0.3.9 setting is not carried over, so everyone starts on Peek. HUD Size, HUD Placement,
+  Screen View and True Size are unchanged. While no panels are shown, the mod no longer copies the
+  picture for them, which saves one full-frame copy per frame.
+- Not in this release: showing only the HUD's own pixels (with the scene see-through around them).
+  The mod only sees the finished picture, where the HUD is already blended into the scene. Getting
+  the HUD on its own means catching the game's interface layer before it is blended, inside the
+  D3D12 command lists, and that step is named differently under each runtime; it needs testing on
+  a PC with the game before it can ship.
+- Thanks to bobinson for testing 0.3.9 in a headset and for the screenshots. The idea of taking the
+  interface before the game blends it follows LarpCity VR (larp-vr by egalitechnology,
+  GPL-3.0-or-later). Ideas only; no code was copied.
+
 ## v0.3.9
 
 - **HUD in View.** In normal play (not Screen View) the minimap, notifications, help text and

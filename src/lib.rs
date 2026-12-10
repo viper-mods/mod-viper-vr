@@ -156,7 +156,9 @@ const K_SCREEN_SIZE: &str = "vr.screen_size";
 const K_MENU_ON_SCREEN: &str = "vr.menu_on_screen";
 const K_OPEN_SEAT_HEAD: &str = "vr.open_seat_head";
 const K_OPEN_SEAT_TRIM: &str = "vr.open_seat_trim";
-const K_HUD_VIEW: &str = "vr.hud_view";
+/// HUD panels mode (0.3.10+). The 0.3.9 key `vr.hud_view` (panels always on) is no longer read,
+/// so everyone starts on the new default.
+const K_HUD_MODE: &str = "vr.hud_mode";
 const K_HUD_SIZE: &str = "vr.hud_size";
 const K_HUD_PLACEMENT: &str = "vr.hud_placement";
 
@@ -474,6 +476,66 @@ impl HudPlacement {
     }
 }
 
+/// When the HUD panels are shown in normal play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum HudMode {
+    /// Never (the HUD stays at the edges of the picture).
+    Off,
+    /// For a few seconds after the player asks for the HUD: the game's own "show HUD" button
+    /// (D-pad Down, `INPUT_HUD_SPECIAL`) or the `hud_peek` action.
+    #[default]
+    Peek,
+    /// All the time (the 0.3.9 behaviour).
+    Always,
+}
+
+impl HudMode {
+    fn label(self) -> &'static str {
+        match self {
+            HudMode::Off => "Off",
+            HudMode::Peek => "Peek",
+            HudMode::Always => "Always",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            HudMode::Off => "off",
+            HudMode::Peek => "peek",
+            HudMode::Always => "always",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "off" => Some(HudMode::Off),
+            "peek" => Some(HudMode::Peek),
+            "always" => Some(HudMode::Always),
+            _ => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            HudMode::Off => HudMode::Peek,
+            HudMode::Peek => HudMode::Always,
+            HudMode::Always => HudMode::Off,
+        }
+    }
+}
+
+/// How long (ms) the HUD panels stay up after a peek.
+const HUD_PEEK_MS: u64 = 6_000;
+
+/// Whether the HUD panels show now: `peek_until_ms` is when the last peek ends.
+fn hud_panels_shown(mode: HudMode, now_ms: u64, peek_until_ms: u64) -> bool {
+    match mode {
+        HudMode::Off => false,
+        HudMode::Peek => now_ms < peek_until_ms,
+        HudMode::Always => true,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum TrackingSource {
     #[default]
@@ -614,8 +676,8 @@ struct VrConfig {
     open_seat_head: bool,
     /// Eye-height trim (metres) for `open_seat_head`.
     open_seat_trim: f32,
-    /// HUD in View: the HUD corners of the picture shown as panels inside the comfortable view.
-    hud_view: bool,
+    /// HUD panels: the HUD corners of the picture shown as panels inside the comfortable view.
+    hud_mode: HudMode,
     hud_size: HudSize,
     hud_placement: HudPlacement,
 }
@@ -649,7 +711,7 @@ impl Default for VrConfig {
             menu_on_screen: true,
             open_seat_head: true,
             open_seat_trim: 0.0,
-            hud_view: true,
+            hud_mode: HudMode::Peek,
             hud_size: HudSize::Medium,
             hud_placement: HudPlacement::FollowHead,
         }
@@ -803,8 +865,8 @@ impl VrConfig {
         if let Some(v) = store.get_f64(K_OPEN_SEAT_TRIM) {
             self.open_seat_trim = v as f32;
         }
-        if let Some(v) = store.get_bool(K_HUD_VIEW) {
-            self.hud_view = v;
+        if let Some(v) = store.get(K_HUD_MODE).as_deref().and_then(HudMode::parse) {
+            self.hud_mode = v;
         }
         if let Some(v) = store.get(K_HUD_SIZE).as_deref().and_then(HudSize::parse) {
             self.hud_size = v;
@@ -854,7 +916,7 @@ impl VrConfig {
         let _ = store.set(K_MENU_ON_SCREEN, if self.menu_on_screen { "true" } else { "false" });
         let _ = store.set(K_OPEN_SEAT_HEAD, if self.open_seat_head { "true" } else { "false" });
         let _ = store.set(K_OPEN_SEAT_TRIM, format!("{:.2}", self.open_seat_trim));
-        let _ = store.set(K_HUD_VIEW, if self.hud_view { "true" } else { "false" });
+        let _ = store.set(K_HUD_MODE, self.hud_mode.as_str());
         let _ = store.set(K_HUD_SIZE, self.hud_size.as_str());
         let _ = store.set(K_HUD_PLACEMENT, self.hud_placement.as_str());
     }
@@ -939,6 +1001,10 @@ struct VrState {
     last_sharp_tc_ms: u64,
     /// Screen View turned on by the player (menu row or the `screen_view` action). Not saved.
     screen_view_on: bool,
+    /// HUD panels in Peek mode: when the current peek ends (ms, `Game::now_ms`).
+    hud_peek_until_ms: u64,
+    /// The time of the last tick (ms), for the peek.
+    now_ms: u64,
     /// Open-seat head anchor: current (smoothed) camera lift in metres.
     head_lift: f32,
     /// Logged the first time the open-seat head anchor engaged this session.
@@ -961,7 +1027,7 @@ type Shared = Rc<RefCell<VrState>>;
 #[cfg_attr(test, allow(dead_code))]
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "VIper VR v0.3.9: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
+        "VIper VR v0.3.10: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
     );
 
     let shared: Shared = Rc::new(RefCell::new(VrState::default()));
@@ -979,6 +1045,13 @@ fn register(m: &mut Mod) {
     // key in Key Bindings, or use the row in the VR menu.
     let s = shared.clone();
     m.unbound_action("screen_view", move |g| toggle_screen_view(g, &s));
+
+    // HUD Peek: the HUD panels for a few seconds (the game's own show-HUD button does the same).
+    let s = shared.clone();
+    m.unbound_action("hud_peek", move |_| {
+        start_hud_peek(&s);
+        Ok(())
+    });
 
     // Optional unbound VR toggle action so players can bind a direct toggle key if desired.
     let s = shared.clone();
@@ -1555,10 +1628,22 @@ fn screen_view_wanted(st: &VrState) -> bool {
     st.config.enabled && (st.screen_view_on || (st.menu_open && st.config.menu_on_screen))
 }
 
-/// Whether the HUD in View panels should be drawn in normal play (Screen View hides them).
-fn hud_view_wanted(cfg: &VrConfig) -> bool {
-    cfg.enabled && cfg.hud_view
+/// Whether the HUD panels should be drawn in normal play (Screen View hides them).
+fn hud_view_wanted(st: &VrState) -> bool {
+    st.config.enabled && hud_panels_shown(st.config.hud_mode, st.now_ms, st.hud_peek_until_ms)
 }
+
+/// Starts (or extends) a HUD peek.
+fn start_hud_peek(shared: &Shared) {
+    {
+        let mut st = shared.borrow_mut();
+        st.hud_peek_until_ms = st.now_ms.saturating_add(HUD_PEEK_MS);
+    }
+    sync_screen_view(shared);
+}
+
+/// The game's own "show HUD" control (D-pad Down in play).
+const CTRL_HUD_SPECIAL: controls::Control = controls::Control::named("INPUT_HUD_SPECIAL");
 
 /// Pushes the Screen View state and the True Size image mapping to the compositor.
 fn sync_screen_view(shared: &Shared) {
@@ -1566,7 +1651,7 @@ fn sync_screen_view(shared: &Shared) {
     let cfg = st.config;
     vr_d3d12::set_screen_view(screen_view_wanted(&st), cfg.screen_size.hfov_deg());
     vr_d3d12::set_hud_view(
-        hud_view_wanted(&cfg),
+        hud_view_wanted(&st),
         cfg.hud_size.hfov_deg(),
         cfg.hud_placement == HudPlacement::FixedAhead,
     );
@@ -1810,7 +1895,12 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
     // Poll active head-tracking backends (VDXR / OpenXR headless + OpenTrack UDP fallback).
     {
         let mut st = shared.borrow_mut();
+        st.now_ms = now_ms;
         sync_trackers(&mut st, now_ms);
+        // The player asked the game for its HUD: show the panels while it is up.
+        if st.config.hud_mode == HudMode::Peek && controls::just_pressed(g, CTRL_HUD_SPECIAL) {
+            st.hud_peek_until_ms = now_ms.saturating_add(HUD_PEEK_MS);
+        }
     }
     sync_screen_view(shared);
     let screen_on = screen_view_wanted(&shared.borrow());
@@ -2378,8 +2468,9 @@ impl VrMenu {
             Row::action("Bike Eye Height")
                 .detail(format!("{:+.2} m", cfg.open_seat_trim))
                 .description("Fine-tune the rider eye height for Head Camera on Bikes (-0.10 to +0.10 m)."),
-            Row::toggle("HUD in View", cfg.hud_view)
-                .description("Show the minimap, notifications, help text, money/weapon and subtitles as panels inside your view, so you don't have to look at the edges of the picture. The 3D scene keeps its size."),
+            Row::action("HUD Panels")
+                .detail(cfg.hud_mode.label())
+                .description("Copies of the HUD corners (minimap, help text, money/weapon, subtitles) as panels inside your view. Peek: for a few seconds after you press the game's show-HUD button (D-pad Down) or the 'hud_peek' key. Always: all the time (they cover part of the view). Off: never."),
             Row::action("HUD Size")
                 .detail(cfg.hud_size.label())
                 .description("How far the HUD panels sit from the centre of your view: Small 45°, Medium 55°, Large 65° wide. Larger is easier to read, smaller is easier to see without moving your eyes."),
@@ -2630,10 +2721,6 @@ impl MenuHandler for VrMenu {
                     self.update_config(g, menu, |c| c.menu_on_screen = on);
                     sync_screen_view(&self.shared);
                 }
-                27 => {
-                    self.update_config(g, menu, |c| c.hud_view = on);
-                    sync_screen_view(&self.shared);
-                }
                 25 => {
                     self.update_config(g, menu, |c| c.open_seat_head = on);
                     if !on {
@@ -2778,6 +2865,13 @@ impl MenuHandler for VrMenu {
                     sync_screen_view(&self.shared);
                 }
                 26 => self.update_config(g, menu, |c| c.open_seat_trim = c.next_open_seat_trim()),
+                27 => {
+                    self.update_config(g, menu, |c| c.hud_mode = c.hud_mode.next());
+                    if self.shared.borrow().config.hud_mode == HudMode::Peek {
+                        start_hud_peek(&self.shared);
+                    }
+                    sync_screen_view(&self.shared);
+                }
                 28 => {
                     self.update_config(g, menu, |c| c.hud_size = c.hud_size.next());
                     sync_screen_view(&self.shared);
@@ -3202,7 +3296,7 @@ mod tests {
     #[test]
     fn hud_view_settings_parse_cycle_and_defaults() {
         let def = VrConfig::default();
-        assert!(def.hud_view, "HUD in View is on by default");
+        assert_eq!(def.hud_mode, HudMode::Peek, "HUD panels only on request by default");
         assert_eq!(def.hud_size, HudSize::Medium);
         assert_eq!(def.hud_placement, HudPlacement::FollowHead);
         for sz in [HudSize::Small, HudSize::Medium, HudSize::Large] {
@@ -3213,16 +3307,40 @@ mod tests {
             assert_eq!(HudPlacement::parse(pl.as_str()), Some(pl));
             assert_eq!(pl.next().next(), pl);
         }
+        for md in [HudMode::Off, HudMode::Peek, HudMode::Always] {
+            assert_eq!(HudMode::parse(md.as_str()), Some(md));
+            assert_eq!(md.next().next().next(), md);
+        }
+        // The 0.3.9 values of the old key mean nothing to the new one.
+        assert_eq!(HudMode::parse("true"), None);
         assert_eq!(HudSize::parse("huge"), None);
         assert!(HudSize::Small.hfov_deg() < HudSize::Medium.hfov_deg());
         assert!(HudSize::Medium.hfov_deg() < HudSize::Large.hfov_deg());
-        let mut cfg = def;
-        assert!(hud_view_wanted(&cfg));
-        cfg.hud_view = false;
-        assert!(!hud_view_wanted(&cfg));
-        cfg.hud_view = true;
-        cfg.enabled = false;
-        assert!(!hud_view_wanted(&cfg));
+    }
+
+    #[test]
+    fn hud_panels_show_only_while_peeking_unless_always() {
+        // No peek yet: nothing in Peek mode, Always shows, Off never.
+        assert!(!hud_panels_shown(HudMode::Peek, 10_000, 0));
+        assert!(hud_panels_shown(HudMode::Always, 10_000, 0));
+        assert!(!hud_panels_shown(HudMode::Off, 10_000, u64::MAX));
+        // A peek at t = 10 s lasts HUD_PEEK_MS.
+        let until = 10_000 + HUD_PEEK_MS;
+        assert!(hud_panels_shown(HudMode::Peek, 10_000, until));
+        assert!(hud_panels_shown(HudMode::Peek, until - 1, until));
+        assert!(!hud_panels_shown(HudMode::Peek, until, until));
+
+        let mut st = VrState::default();
+        st.now_ms = 50_000;
+        assert!(!hud_view_wanted(&st), "Peek mode shows nothing until asked");
+        st.hud_peek_until_ms = st.now_ms + HUD_PEEK_MS;
+        assert!(hud_view_wanted(&st));
+        st.now_ms += HUD_PEEK_MS;
+        assert!(!hud_view_wanted(&st), "the peek ends by itself");
+        st.config.hud_mode = HudMode::Always;
+        assert!(hud_view_wanted(&st));
+        st.config.enabled = false;
+        assert!(!hud_view_wanted(&st));
     }
 
     #[test]
