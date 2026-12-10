@@ -69,7 +69,7 @@ viper::register!(register);
 
 // --- Constants & bounds ----------------------------------------------------------------------------
 
-const MOD_VERSION: &str = "0.3.7";
+const MOD_VERSION: &str = "0.3.8";
 
 static VR_SHARP_XML: &[u8] = include_bytes!("vr_sharp.xml");
 const VR_SHARP_MODIFIER_NAME: &str = "viper_vr_sharp";
@@ -151,6 +151,11 @@ const K_EYE_FORWARD: &str = "vr.eye_forward";
 const K_NEAR_CLIP: &str = "vr.near_clip";
 const K_INVERT_PITCH: &str = "vr.invert_pitch";
 const K_INVERT_YAW: &str = "vr.invert_yaw";
+const K_TRUE_SIZE: &str = "vr.image_true_size";
+const K_SCREEN_SIZE: &str = "vr.screen_size";
+const K_MENU_ON_SCREEN: &str = "vr.menu_on_screen";
+const K_OPEN_SEAT_HEAD: &str = "vr.open_seat_head";
+const K_OPEN_SEAT_TRIM: &str = "vr.open_seat_trim";
 
 // --- Configuration ---------------------------------------------------------------------------------
 
@@ -319,6 +324,59 @@ impl SnapTurn {
     }
 }
 
+/// Size of the Screen View flat screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ScreenSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl ScreenSize {
+    fn label(self) -> &'static str {
+        match self {
+            ScreenSize::Small => "Small",
+            ScreenSize::Medium => "Medium",
+            ScreenSize::Large => "Large",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ScreenSize::Small => "small",
+            ScreenSize::Medium => "medium",
+            ScreenSize::Large => "large",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "small" => Some(ScreenSize::Small),
+            "medium" => Some(ScreenSize::Medium),
+            "large" => Some(ScreenSize::Large),
+            _ => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            ScreenSize::Small => ScreenSize::Medium,
+            ScreenSize::Medium => ScreenSize::Large,
+            ScreenSize::Large => ScreenSize::Small,
+        }
+    }
+
+    /// Horizontal angle (degrees) the screen covers at its 2 m distance.
+    fn hfov_deg(self) -> f32 {
+        match self {
+            ScreenSize::Small => vr_d3d12::SCREEN_SIZE_SMALL_DEG,
+            ScreenSize::Medium => vr_d3d12::SCREEN_SIZE_MEDIUM_DEG,
+            ScreenSize::Large => vr_d3d12::SCREEN_SIZE_LARGE_DEG,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum TrackingSource {
     #[default]
@@ -448,6 +506,17 @@ struct VrConfig {
     invert_pitch: bool,
     /// Flip head-tracking yaw (look left -> camera right). Default OFF (see `invert_pitch`).
     invert_yaw: bool,
+    /// Show the game picture at the angular size it was rendered with (ON), or stretch it over
+    /// the whole headset view (OFF, the pre-0.3.7 behaviour).
+    true_size: bool,
+    /// Screen View size.
+    screen_size: ScreenSize,
+    /// Show the game on the flat screen while this mod's menu is open.
+    menu_on_screen: bool,
+    /// Raise the native first-person camera to the rider's eyes on bikes, quads and open seats.
+    open_seat_head: bool,
+    /// Eye-height trim (metres) for `open_seat_head`.
+    open_seat_trim: f32,
 }
 
 impl Default for VrConfig {
@@ -474,6 +543,11 @@ impl Default for VrConfig {
             near_clip: DEFAULT_NEAR_CLIP,
             invert_pitch: false,
             invert_yaw: false,
+            true_size: true,
+            screen_size: ScreenSize::Medium,
+            menu_on_screen: true,
+            open_seat_head: true,
+            open_seat_trim: 0.0,
         }
     }
 }
@@ -507,7 +581,18 @@ impl VrConfig {
             MAX_NEAR_CLIP,
             DEFAULT_NEAR_CLIP,
         );
+        self.open_seat_trim = clamp_finite(self.open_seat_trim, -0.10, 0.10, 0.0);
         self
+    }
+
+    /// Cycles the open-seat eye-height trim through `OPEN_SEAT_TRIM_PRESETS`.
+    fn next_open_seat_trim(&self) -> f32 {
+        for &preset in native_fp::OPEN_SEAT_TRIM_PRESETS {
+            if preset > self.open_seat_trim + 0.01 {
+                return preset;
+            }
+        }
+        native_fp::OPEN_SEAT_TRIM_PRESETS[0]
     }
 
     fn load_from_store(&mut self, g: &Game<'_>) {
@@ -599,6 +684,21 @@ impl VrConfig {
         if let Some(v) = store.get_bool(K_INVERT_YAW) {
             self.invert_yaw = v;
         }
+        if let Some(v) = store.get_bool(K_TRUE_SIZE) {
+            self.true_size = v;
+        }
+        if let Some(v) = store.get(K_SCREEN_SIZE).as_deref().and_then(ScreenSize::parse) {
+            self.screen_size = v;
+        }
+        if let Some(v) = store.get_bool(K_MENU_ON_SCREEN) {
+            self.menu_on_screen = v;
+        }
+        if let Some(v) = store.get_bool(K_OPEN_SEAT_HEAD) {
+            self.open_seat_head = v;
+        }
+        if let Some(v) = store.get_f64(K_OPEN_SEAT_TRIM) {
+            self.open_seat_trim = v as f32;
+        }
         *self = self.clamped();
     }
 
@@ -636,6 +736,11 @@ impl VrConfig {
         let _ = store.set(K_NEAR_CLIP, format!("{:.2}", self.near_clip));
         let _ = store.set(K_INVERT_PITCH, if self.invert_pitch { "true" } else { "false" });
         let _ = store.set(K_INVERT_YAW, if self.invert_yaw { "true" } else { "false" });
+        let _ = store.set(K_TRUE_SIZE, if self.true_size { "true" } else { "false" });
+        let _ = store.set(K_SCREEN_SIZE, self.screen_size.as_str());
+        let _ = store.set(K_MENU_ON_SCREEN, if self.menu_on_screen { "true" } else { "false" });
+        let _ = store.set(K_OPEN_SEAT_HEAD, if self.open_seat_head { "true" } else { "false" });
+        let _ = store.set(K_OPEN_SEAT_TRIM, format!("{:.2}", self.open_seat_trim));
     }
 
     /// Half-IPD in metres scaled by `depth_scale` (for AER left/right eye offset).
@@ -716,6 +821,12 @@ struct VrState {
     sharp_tc_active: bool,
     /// Last timestamp (ms) we refreshed `viper_vr_sharp` timecycle modifier.
     last_sharp_tc_ms: u64,
+    /// Screen View turned on by the player (menu row or the `screen_view` action). Not saved.
+    screen_view_on: bool,
+    /// Open-seat head anchor: current (smoothed) camera lift in metres.
+    head_lift: f32,
+    /// Logged the first time the open-seat head anchor engaged this session.
+    logged_head_lift: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -734,7 +845,7 @@ type Shared = Rc<RefCell<VrState>>;
 #[cfg_attr(test, allow(dead_code))]
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "VIper VR v0.3.5: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
+        "VIper VR v0.3.8: true full-headset native D3D12 OpenXR VR (XR_KHR_D3D12_enable) for GTA VI with direct Native First-Person camera toggle & adjustable VR FP FOV (85-125 deg, default 108 deg), adjustable 3D Depth Scale stereo convergence, per-eye ATW anti-blur & motion-blur suppression, 60-90 Hz zero-lag head tracking, and headless OpenXR / OpenTrack fallback.",
     );
 
     let shared: Shared = Rc::new(RefCell::new(VrState::default()));
@@ -747,6 +858,11 @@ fn register(m: &mut Mod) {
     // Live Recenter VR View action (default Home, rebindable in Key Bindings).
     let s = shared.clone();
     m.action("recenter", Key::Home, move |g| recenter_vr(g, &s));
+
+    // Screen View: the whole game (menus, map, HUD) on a flat screen. Unbound by default; bind a
+    // key in Key Bindings, or use the row in the VR menu.
+    let s = shared.clone();
+    m.unbound_action("screen_view", move |g| toggle_screen_view(g, &s));
 
     // Optional unbound VR toggle action so players can bind a direct toggle key if desired.
     let s = shared.clone();
@@ -1268,6 +1384,8 @@ fn restore_native_fp_if_switched(shared: &Shared, unhook_d3d12: bool) {
 
 fn shutdown_vr(g: &Game<'_>, shared: &Shared, unhook_d3d12: bool) {
     stop_vr_loop(g, shared);
+    clear_open_seat_head(shared);
+    vr_d3d12::set_screen_view(false, vr_d3d12::SCREEN_SIZE_MEDIUM_DEG);
     restore_native_fp_if_switched(shared, unhook_d3d12);
     clear_sharp_timecycle(g, shared, unhook_d3d12);
     vr_d3d12::set_native_look(false, DEFAULT_HEAD_SENS);
@@ -1300,6 +1418,104 @@ fn shutdown_vr(g: &Game<'_>, shared: &Shared, unhook_d3d12: bool) {
         let _ = g.stop_rendering_cameras(0);
         c.destroy();
     }
+}
+
+fn toggle_screen_view(g: &Game<'_>, shared: &Shared) -> Result<()> {
+    let on = {
+        let mut st = shared.borrow_mut();
+        st.screen_view_on = !st.screen_view_on;
+        st.screen_view_on
+    };
+    sync_screen_view(shared);
+    g.notify(if on {
+        "VIper VR: Screen View ON (whole game on a flat screen)"
+    } else {
+        "VIper VR: Screen View OFF"
+    })
+}
+
+/// Whether the flat screen should be up now (player's toggle, or this mod's menu is open).
+fn screen_view_wanted(st: &VrState) -> bool {
+    st.config.enabled && (st.screen_view_on || (st.menu_open && st.config.menu_on_screen))
+}
+
+/// Pushes the Screen View state and the True Size image mapping to the compositor.
+fn sync_screen_view(shared: &Shared) {
+    let st = shared.borrow();
+    let cfg = st.config;
+    vr_d3d12::set_screen_view(screen_view_wanted(&st), cfg.screen_size.hfov_deg());
+    // True Size only in live play: cutscenes, death and the vehicle yield keep filling the view.
+    let game_vfov = if st.paused_reason != PauseReason::None {
+        0.0
+    } else {
+        native_fp::last_frame_fov_deg().unwrap_or(if cfg.camera_mode == CameraMode::ScriptCameraRig {
+            cfg.fov
+        } else {
+            0.0
+        })
+    };
+    vr_d3d12::set_image_mapping(cfg.true_size, game_vfov);
+}
+
+/// Player eye position in world space from the ped's origin, basis (`[right, forward, up]`) and
+/// the eye point in ped-local coordinates.
+fn eye_world_from_local(origin: Vec3, basis: [Vec3; 3], local: Vec3) -> Vec3 {
+    let [right, fwd, up] = basis;
+    origin + right * local.x + fwd * local.y + up * local.z
+}
+
+/// Open-seat head anchor: raises the native first-person camera to the rider's eyes on scooters,
+/// motorbikes, bicycles, quads and open boats, where the game's camera sits at chest height.
+fn update_open_seat_head(shared: &Shared, me: &Ped<'_>, in_vehicle: bool) {
+    let (enabled, trim, prev) = {
+        let st = shared.borrow();
+        (st.config.open_seat_head, st.config.open_seat_trim, st.head_lift)
+    };
+    let fp_active = native_fp::is_native_fp_active().unwrap_or(false);
+    let target = if enabled && in_vehicle && fp_active {
+        match (
+            native_fp::last_frame_camera(),
+            read_head_bone_local(me),
+            me.position(),
+            me.basis(),
+        ) {
+            (Some((cam, _)), Some(local), Ok(origin), Ok(basis)) => {
+                let eye = eye_world_from_local(origin, basis, local);
+                native_fp::open_seat_lift_target(cam, [eye.x, eye.y, eye.z], trim)
+            }
+            _ => prev,
+        }
+    } else {
+        0.0
+    };
+    let next = if target == 0.0 && (!enabled || !in_vehicle || !fp_active) {
+        0.0
+    } else {
+        native_fp::smooth_lift(prev, target)
+    };
+    let log_now = {
+        let mut st = shared.borrow_mut();
+        st.head_lift = next;
+        let first = next > 0.05 && !st.logged_head_lift;
+        if first {
+            st.logged_head_lift = true;
+        }
+        first
+    };
+    if let Some(err) = native_fp::set_head_lift(next > 0.0, next) {
+        viper::log!("viper-vr: open-seat head anchor unavailable ({err})");
+    }
+    if log_now {
+        viper::log!(
+            "viper-vr: open-seat head anchor engaged (camera raised {:.2} m to eye level)",
+            next
+        );
+    }
+}
+
+fn clear_open_seat_head(shared: &Shared) {
+    shared.borrow_mut().head_lift = 0.0;
+    let _ = native_fp::set_head_lift(false, 0.0);
 }
 
 fn toggle_vr(g: &Game<'_>, shared: &Shared) -> Result<()> {
@@ -1353,6 +1569,7 @@ fn recenter_vr(g: &Game<'_>, shared: &Shared) -> Result<()> {
         st.openxr.recenter();
         st.tracker.recenter();
         vr_d3d12::reset_look_delta();
+        vr_d3d12::reanchor_screen();
         st.snap_yaw_offset = 0.0;
         st.smoothed_head_local = None;
         let snap = vr_d3d12::snapshot();
@@ -1469,10 +1686,13 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
         let mut st = shared.borrow_mut();
         sync_trackers(&mut st, now_ms);
     }
+    sync_screen_view(shared);
+    let screen_on = screen_view_wanted(&shared.borrow());
 
     // Yield cleanly during cutscenes.
     if g.cutscene_active() {
         sync_native_fp_fov(shared, true);
+        clear_open_seat_head(shared);
         vr_d3d12::set_native_look(false, cfg.head_sensitivity);
         if shared.borrow().cam.is_some() {
             release_active_camera(g, shared, PauseReason::Cutscene);
@@ -1484,6 +1704,7 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
 
     let Ok(me) = g.player() else {
         sync_native_fp_fov(shared, true);
+        clear_open_seat_head(shared);
         vr_d3d12::set_native_look(false, cfg.head_sensitivity);
         return Ok(Flow::Continue);
     };
@@ -1491,6 +1712,7 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
     // Yield cleanly while dead; automatically resumes after respawn.
     if me.death_state().is_ok_and(|d| d.is_dead()) {
         sync_native_fp_fov(shared, true);
+        clear_open_seat_head(shared);
         vr_d3d12::set_native_look(false, cfg.head_sensitivity);
         if shared.borrow().cam.is_some() {
             release_active_camera(g, shared, PauseReason::Dead);
@@ -1505,6 +1727,7 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
     // If Vehicle Cockpit VR is disabled and player is in a vehicle, yield to gameplay camera.
     if in_vehicle && !cfg.vehicle_cockpit {
         sync_native_fp_fov(shared, true);
+        clear_open_seat_head(shared);
         vr_d3d12::set_native_look(false, cfg.head_sensitivity);
         if shared.borrow().cam.is_some() {
             release_active_camera(g, shared, PauseReason::VehicleYield);
@@ -1554,7 +1777,9 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
             ensure_native_fp_enabled(shared, false);
         }
         sync_native_fp_fov(shared, false);
-        let look_active = !menu_open && cfg.tracking_source != TrackingSource::Off;
+        update_open_seat_head(shared, &me, in_vehicle);
+        // While the flat screen is up, the head looks at the screen, not around the world.
+        let look_active = !menu_open && !screen_on && cfg.tracking_source != TrackingSource::Off;
         vr_d3d12::set_native_look_invert(cfg.invert_pitch, cfg.invert_yaw);
         vr_d3d12::set_native_look(look_active, cfg.head_sensitivity);
         // When using Headless OpenXR or OpenTrack UDP without D3D12 Present tracking,
@@ -1571,6 +1796,7 @@ fn tick_vr(g: &Game<'_>, shared: &Shared) -> Result<Flow> {
         return Ok(Flow::Continue);
     }
     sync_native_fp_fov(shared, true);
+    clear_open_seat_head(shared);
 
     // --- Legacy Script Camera Rig Mode ---
     vr_d3d12::set_native_look(false, cfg.head_sensitivity);
@@ -2011,6 +2237,21 @@ impl VrMenu {
                 .description("Flip head-tracking up/down. Turn ON if looking up moves the camera down."),
             Row::toggle("Invert Yaw", cfg.invert_yaw)
                 .description("Flip head-tracking left/right. Turn ON if looking left turns the camera right."),
+            Row::toggle("Screen View (Menus, Map, HUD)", st.screen_view_on)
+                .description("Show the whole game on a flat screen in front of you, so the pause menu, map, phone and HUD corners are readable. Head look pauses while it is on. Bindable as 'screen_view' in Key Bindings."),
+            Row::action("Screen Size")
+                .detail(cfg.screen_size.label())
+                .description("Size of the Screen View flat screen (2 m away): Small 45°, Medium 60°, Large 75° wide."),
+            Row::toggle("VR Menu on Screen", cfg.menu_on_screen)
+                .description("Show the game on the flat screen while this menu is open. Turn OFF to preview depth/IPD changes live in 3D."),
+            Row::action("Image Size")
+                .detail(if cfg.true_size { "True Size (1:1)" } else { "Fill Headset" })
+                .description("True Size shows the game at the angle it was rendered with, so head turns match 1:1 and nothing looks zoomed. Fill Headset stretches it over the whole view (old behaviour)."),
+            Row::toggle("Head Camera on Bikes", cfg.open_seat_head)
+                .description("Raise the first-person camera to the rider's eyes on scooters, motorbikes, bicycles, quads and open boats, where the game puts it at chest height."),
+            Row::action("Bike Eye Height")
+                .detail(format!("{:+.2} m", cfg.open_seat_trim))
+                .description("Fine-tune the rider eye height for Head Camera on Bikes (-0.10 to +0.10 m)."),
         ];
         Page::new(PAGE_MAIN, format!("VIper VR v{MOD_VERSION}"), rows)
     }
@@ -2187,12 +2428,14 @@ impl MenuHandler for VrMenu {
             st.last_menu_refresh_ms = now;
             st.menu_open = true;
         }
+        sync_screen_view(&self.shared);
         vr_d3d12::set_native_look(false, self.shared.borrow().config.head_sensitivity);
         Ok(self.main_page(now))
     }
 
     fn closed(&mut self, _: &Game<'_>) {
         self.shared.borrow_mut().menu_open = false;
+        sync_screen_view(&self.shared);
         vr_d3d12::reset_look_delta();
     }
 
@@ -2244,6 +2487,21 @@ impl MenuHandler for VrMenu {
                 16 => self.update_config(g, menu, |c| c.vehicle_cockpit = on),
                 19 => self.update_config(g, menu, |c| c.invert_pitch = on),
                 20 => self.update_config(g, menu, |c| c.invert_yaw = on),
+                21 => {
+                    self.shared.borrow_mut().screen_view_on = on;
+                    sync_screen_view(&self.shared);
+                    self.refresh_current_page(g, menu);
+                }
+                23 => {
+                    self.update_config(g, menu, |c| c.menu_on_screen = on);
+                    sync_screen_view(&self.shared);
+                }
+                25 => {
+                    self.update_config(g, menu, |c| c.open_seat_head = on);
+                    if !on {
+                        clear_open_seat_head(&self.shared);
+                    }
+                }
                 _ => {}
             },
             MenuEvent::Selected {
@@ -2373,6 +2631,15 @@ impl MenuHandler for VrMenu {
                     }
                 }
                 18 => menu.push(self.advanced_page()),
+                22 => {
+                    self.update_config(g, menu, |c| c.screen_size = c.screen_size.next());
+                    sync_screen_view(&self.shared);
+                }
+                24 => {
+                    self.update_config(g, menu, |c| c.true_size = !c.true_size);
+                    sync_screen_view(&self.shared);
+                }
+                26 => self.update_config(g, menu, |c| c.open_seat_trim = c.next_open_seat_trim()),
                 _ => {}
             },
             MenuEvent::Selected {
@@ -2457,6 +2724,206 @@ impl MenuHandler for VrMenu {
 mod tests {
     use super::*;
     use crate::opentrack::{parse_opentrack_packet, relative_pose, RawPose};
+
+    // --- 0.3.7: open-seat head anchor, True Size and Screen View --------------------------------
+
+    fn approx(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn eye_world_from_local_follows_ped_basis() {
+        // Ped facing north (identity basis): local offsets map straight onto world axes.
+        let id = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let e = eye_world_from_local(Vec3::new(10.0, 20.0, 5.0), id, Vec3::new(0.0, 0.06, 0.73));
+        assert!(vec3_approx_eq(e, Vec3::new(10.0, 20.06, 5.73)));
+
+        // Ped facing east (heading -90°): right = -north... use the game's own basis.
+        let b = viper_rt::math::basis(-core::f32::consts::FRAC_PI_2);
+        let e = eye_world_from_local(Vec3::new(0.0, 0.0, 1.0), b, Vec3::new(0.0, 0.5, 0.7));
+        // Forward is east (+x): 0.5 m forward lands at x = +0.5; height adds along up.
+        assert!(approx(e.x, 0.5, 1e-4) && approx(e.y, 0.0, 1e-4) && approx(e.z, 1.7, 1e-4));
+
+        // A leaning bike (rolled 20°) moves the eye sideways and lowers it.
+        let roll = 20f32.to_radians();
+        let leaned = [
+            Vec3::new(roll.cos(), 0.0, -roll.sin()),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(roll.sin(), 0.0, roll.cos()),
+        ];
+        let e = eye_world_from_local(Vec3::ZERO, leaned, Vec3::new(0.0, 0.0, 0.8));
+        assert!(approx(e.x, 0.8 * roll.sin(), 1e-4) && approx(e.z, 0.8 * roll.cos(), 1e-4));
+    }
+
+    #[test]
+    fn open_seat_lift_raises_chest_camera_to_eyes_only() {
+        use crate::native_fp::{
+            open_seat_lift_target, smooth_lift, OPEN_SEAT_DEADZONE_M, OPEN_SEAT_MAX_LIFT_M,
+        };
+        let eye = [100.0, 200.0, 31.6];
+
+        // Scooter: camera 0.45 m below the eyes (chest), 0.2 m ahead -> raised by gap - deadzone.
+        let lift = open_seat_lift_target([100.0, 200.2, 31.15], eye, 0.0);
+        assert!(approx(lift, 0.45 - OPEN_SEAT_DEADZONE_M, 1e-4), "{lift}");
+        // Trim adds on top once engaged.
+        let trimmed = open_seat_lift_target([100.0, 200.2, 31.15], eye, 0.05);
+        assert!(approx(trimmed, 0.45 - OPEN_SEAT_DEADZONE_M + 0.05, 1e-4));
+
+        // Closed car: camera already within the dead zone of the eyes -> untouched, even with trim.
+        assert_eq!(open_seat_lift_target([100.0, 200.0, 31.55], eye, 0.0), 0.0);
+        assert_eq!(open_seat_lift_target([100.0, 200.0, 31.55], eye, 0.10), 0.0);
+        // Camera above the eyes (e.g. a tall seat) is never lowered.
+        assert_eq!(open_seat_lift_target([100.0, 200.0, 31.9], eye, 0.0), 0.0);
+
+        // Third-person or cinematic camera metres away -> not a seat camera.
+        assert_eq!(open_seat_lift_target([100.0, 195.0, 31.0], eye, 0.0), 0.0);
+        // Camera far below (under the vehicle / bogus) -> ignored.
+        assert_eq!(open_seat_lift_target([100.0, 200.0, 29.0], eye, 0.0), 0.0);
+        // Large but plausible gaps are capped.
+        let capped = open_seat_lift_target([100.0, 200.0, 31.6 - 0.95], eye, 0.10);
+        assert!(capped <= OPEN_SEAT_MAX_LIFT_M + 1e-6);
+        // NaN never produces a lift.
+        assert_eq!(open_seat_lift_target([f32::NAN, 0.0, 0.0], eye, 0.0), 0.0);
+        assert_eq!(open_seat_lift_target([100.0, 200.0, 31.0], [f32::INFINITY, 0.0, 0.0], 0.0), 0.0);
+
+        // Smoothing converges without overshoot and snaps when close.
+        let mut v = 0.0;
+        for _ in 0..60 {
+            let n = smooth_lift(v, 0.37);
+            assert!(n >= v && n <= 0.37);
+            v = n;
+        }
+        assert_eq!(v, 0.37);
+        // Dismount: eases back down to exactly zero.
+        for _ in 0..80 {
+            v = smooth_lift(v, 0.0);
+        }
+        assert_eq!(v, 0.0);
+        assert_eq!(smooth_lift(f32::NAN, 0.2), 0.2 * crate::native_fp::OPEN_SEAT_LIFT_SMOOTH);
+    }
+
+    #[test]
+    fn open_seat_trim_cycles_and_clamps() {
+        let mut c = VrConfig::default();
+        assert!(c.open_seat_head && c.open_seat_trim == 0.0);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            c.open_seat_trim = c.next_open_seat_trim();
+            seen.push((c.open_seat_trim * 100.0).round() as i32);
+        }
+        assert_eq!(seen, vec![5, 10, -10, -5, 0]);
+        assert_eq!(VrConfig { open_seat_trim: 0.5, ..c }.clamped().open_seat_trim, 0.10);
+        assert_eq!(VrConfig { open_seat_trim: f32::NAN, ..c }.clamped().open_seat_trim, 0.0);
+    }
+
+    #[test]
+    fn true_size_fov_matches_the_rendered_angles() {
+        use crate::vr_d3d12::{compute_true_size_copy_and_subimage, true_size_fov};
+        // Full 1080-row picture at 108° vertical spans exactly ±54° vertically.
+        let f = true_size_fov(108.0, 1080, 1832, 1080).unwrap();
+        assert!(approx(f.angle_up, 54f32.to_radians(), 1e-4));
+        assert!(approx(f.angle_down, -54f32.to_radians(), 1e-4));
+        // Width follows square pixels: tan(h) = tan(54°) * 1832/1080.
+        let expect_h = (54f32.to_radians().tan() * 1832.0 / 1080.0).atan();
+        assert!(approx(f.angle_right, expect_h, 1e-4) && approx(f.angle_left, -expect_h, 1e-4));
+        // A crop of half the height covers the matching (smaller) angle.
+        let half = true_size_fov(90.0, 1000, 500, 500).unwrap();
+        assert!(approx(half.angle_up, (0.5f32).atan(), 1e-4));
+        // Unknown / scope / bogus FOVs fall back to filling the headset.
+        assert!(true_size_fov(0.0, 1080, 100, 100).is_none());
+        assert!(true_size_fov(20.0, 1080, 100, 100).is_none());
+        assert!(true_size_fov(f32::NAN, 1080, 100, 100).is_none());
+        assert!(true_size_fov(108.0, 0, 100, 100).is_none());
+
+        // True Size copies the whole height and as much width as the eye image holds.
+        let (r, rect) = compute_true_size_copy_and_subimage(1920, 1080, 1832, 1920, 0, 0).unwrap();
+        assert_eq!(r.src_box.bottom - r.src_box.top, 1080);
+        assert_eq!(r.src_box.right - r.src_box.left, 1832);
+        assert_eq!(r.src_box.left, 44);
+        assert_eq!((rect.offset.x, rect.offset.y), (0, 420));
+        assert_eq!((rect.extent.width, rect.extent.height), (1832, 1080));
+        // A 4K picture taller than the eye image is cropped vertically, centered.
+        let (r, _) = compute_true_size_copy_and_subimage(3840, 2160, 1832, 1920, 1, 0).unwrap();
+        assert_eq!(r.src_box.bottom - r.src_box.top, 1920);
+        assert_eq!(r.src_box.top, 120);
+        // Convergence shifts the two eyes in opposite directions within the margin.
+        let (l, _) = compute_true_size_copy_and_subimage(1920, 1080, 1832, 1920, 0, 10).unwrap();
+        let (rr, _) = compute_true_size_copy_and_subimage(1920, 1080, 1832, 1920, 1, 10).unwrap();
+        assert_eq!((l.src_box.left, rr.src_box.left), (34, 54));
+        assert!(compute_true_size_copy_and_subimage(0, 1080, 1832, 1920, 0, 0).is_none());
+    }
+
+    #[test]
+    fn screen_quad_sits_ahead_upright_and_sized() {
+        use crate::openxr::{XrPosef, XrQuaternionf, XrVector3f};
+        use crate::vr_d3d12::{screen_quad_pose, screen_quad_size, SCREEN_DISTANCE_M};
+
+        // 60° wide at 2 m: 2 * 2 * tan(30°) = 2.309 m, 16:9 height.
+        let (w, h) = screen_quad_size(SCREEN_DISTANCE_M, 60.0, 16.0 / 9.0);
+        assert!(approx(w, 4.0 * 30f32.to_radians().tan(), 1e-4));
+        assert!(approx(h, w * 9.0 / 16.0, 1e-4));
+        let (w2, _) = screen_quad_size(f32::NAN, f32::NAN, f32::NAN);
+        assert!(w2.is_finite() && w2 > 0.5);
+
+        // Looking straight ahead from (0, 1.6, 0): screen 2 m ahead along -Z, identity rotation.
+        let head = XrPosef {
+            orientation: XrQuaternionf::IDENTITY,
+            position: XrVector3f { x: 0.0, y: 1.6, z: 0.0 },
+        };
+        let p = screen_quad_pose(head, 2.0);
+        assert!(approx(p.position.x, 0.0, 1e-5) && approx(p.position.y, 1.6, 1e-5));
+        assert!(approx(p.position.z, -2.0, 1e-5));
+        assert!(approx(p.orientation.y, 0.0, 1e-5) && approx(p.orientation.w, 1.0, 1e-5));
+
+        // Head turned 90° left (yaw about +Y) and pitched down 30°: screen still at eye height,
+        // 2 m to the left (-X), upright (no pitch/roll in the quad's rotation).
+        let yaw = core::f32::consts::FRAC_PI_2;
+        let pitch = -30f32.to_radians();
+        let qy = XrQuaternionf { x: 0.0, y: (yaw / 2.0).sin(), z: 0.0, w: (yaw / 2.0).cos() };
+        let qx = XrQuaternionf { x: (pitch / 2.0).sin(), y: 0.0, z: 0.0, w: (pitch / 2.0).cos() };
+        // q = qy * qx (yaw then local pitch)
+        let q = XrQuaternionf {
+            w: qy.w * qx.w - qy.y * 0.0 - 0.0 - 0.0,
+            x: qy.w * qx.x,
+            y: qy.y * qx.w,
+            z: -qy.y * qx.x,
+        };
+        let p = screen_quad_pose(
+            XrPosef { orientation: q, position: XrVector3f { x: 1.0, y: 1.7, z: 3.0 } },
+            2.0,
+        );
+        assert!(approx(p.position.x, -1.0, 1e-4), "{:?}", p.position);
+        assert!(approx(p.position.y, 1.7, 1e-5));
+        assert!(approx(p.position.z, 3.0, 1e-4));
+        assert!(approx(p.orientation.x, 0.0, 1e-6) && approx(p.orientation.z, 0.0, 1e-6));
+        assert!(approx(p.orientation.y, (yaw / 2.0).sin(), 1e-4));
+        assert!(approx(p.orientation.w, (yaw / 2.0).cos(), 1e-4));
+    }
+
+    #[test]
+    fn screen_view_settings_parse_cycle_and_persist_defaults() {
+        let def = VrConfig::default();
+        assert!(def.true_size && def.menu_on_screen);
+        assert_eq!(def.screen_size, ScreenSize::Medium);
+        assert_eq!(ScreenSize::Medium.next(), ScreenSize::Large);
+        assert_eq!(ScreenSize::Large.next(), ScreenSize::Small);
+        for sz in [ScreenSize::Small, ScreenSize::Medium, ScreenSize::Large] {
+            assert_eq!(ScreenSize::parse(sz.as_str()), Some(sz));
+        }
+        assert!(ScreenSize::Small.hfov_deg() < ScreenSize::Large.hfov_deg());
+
+        // The flat screen shows for the player's toggle, or for this menu when enabled.
+        let mut st = VrState::default();
+        assert!(!screen_view_wanted(&st));
+        st.menu_open = true;
+        assert!(screen_view_wanted(&st));
+        st.config.menu_on_screen = false;
+        assert!(!screen_view_wanted(&st));
+        st.screen_view_on = true;
+        assert!(screen_view_wanted(&st));
+        st.config.enabled = false;
+        assert!(!screen_view_wanted(&st));
+    }
 
     fn make_packet(vals: [f64; 6]) -> [u8; 48] {
         let mut out = [0u8; 48];
@@ -3017,6 +3484,15 @@ mod tests {
         assert_eq!(XR_TYPE_FRAME_END_INFO, 12);
         assert_eq!(XR_TYPE_FRAME_WAIT_INFO, 33);
         assert_eq!(XR_TYPE_COMPOSITION_LAYER_PROJECTION, 35);
+        assert_eq!(XR_TYPE_COMPOSITION_LAYER_QUAD, 36);
+        // XrCompositionLayerQuad (OpenXR 1.0, x64): 112 bytes.
+        assert_eq!(size_of::<XrCompositionLayerQuad>(), 112);
+        assert_eq!(offset_of!(XrCompositionLayerQuad, layer_flags), 16);
+        assert_eq!(offset_of!(XrCompositionLayerQuad, space), 24);
+        assert_eq!(offset_of!(XrCompositionLayerQuad, eye_visibility), 32);
+        assert_eq!(offset_of!(XrCompositionLayerQuad, sub_image), 40);
+        assert_eq!(offset_of!(XrCompositionLayerQuad, pose), 72);
+        assert_eq!(offset_of!(XrCompositionLayerQuad, size), 100);
         assert_eq!(XR_TYPE_VIEW_CONFIGURATION_VIEW, 41);
         assert_eq!(XR_TYPE_FRAME_STATE, 44);
         assert_eq!(XR_TYPE_FRAME_BEGIN_INFO, 46);
@@ -3547,7 +4023,7 @@ mod tests {
             shared: Rc::new(RefCell::new(VrState::default())),
         };
         let main = menu.main_page(0);
-        assert_eq!(main.rows.len(), 21);
+        assert_eq!(main.rows.len(), 27);
 
         // Invert Pitch / Invert Yaw default OFF and flip only their own axis.
         assert!(!def.invert_pitch && !def.invert_yaw);

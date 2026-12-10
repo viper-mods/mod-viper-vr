@@ -152,6 +152,7 @@ pub const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
 pub const XR_TYPE_INSTANCE_PROPERTIES: i32 = 32;
 pub const XR_TYPE_FRAME_WAIT_INFO: i32 = 33;
 pub const XR_TYPE_COMPOSITION_LAYER_PROJECTION: i32 = 35;
+pub const XR_TYPE_COMPOSITION_LAYER_QUAD: i32 = 36;
 pub const XR_TYPE_REFERENCE_SPACE_CREATE_INFO: i32 = 37;
 pub const XR_TYPE_VIEW_CONFIGURATION_VIEW: i32 = 41;
 pub const XR_TYPE_SPACE_LOCATION: i32 = 42;
@@ -369,6 +370,31 @@ pub struct XrCompositionLayerProjection {
     pub space: u64,
     pub view_count: u32,
     pub views: *const XrCompositionLayerProjectionView,
+}
+
+/// OpenXR `XrExtent2Df` (metres).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct XrExtent2Df {
+    pub width: f32,
+    pub height: f32,
+}
+
+/// OpenXR `XrEyeVisibility`: the layer is shown to both eyes.
+pub const XR_EYE_VISIBILITY_BOTH: u32 = 0;
+
+/// OpenXR `XrCompositionLayerQuad` (a flat image placed in a reference space; 112 bytes on x64).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XrCompositionLayerQuad {
+    pub ty: i32,
+    pub next: *const core::ffi::c_void,
+    pub layer_flags: u64,
+    pub space: u64,
+    pub eye_visibility: u32,
+    pub sub_image: XrSwapchainSubImage,
+    pub pose: XrPosef,
+    pub size: XrExtent2Df,
 }
 
 /// OpenXR `XrFrameEndInfo` (40 bytes on x64).

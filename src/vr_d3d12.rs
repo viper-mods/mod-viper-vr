@@ -578,6 +578,22 @@ pub fn compute_vr_copy_and_subimage_for_eye(
         copy_h &= !1;
     }
 
+    Some(centered_region(src_w, src_h, dst_w, dst_h, copy_w, copy_h, eye_idx, convergence_px))
+}
+
+/// Centers a `copy_w × copy_h` copy in both the source and the destination, shifting the source
+/// window by the eye's convergence (`-shift` left eye, `+shift` right eye) within the margin.
+#[allow(clippy::too_many_arguments)]
+fn centered_region(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    copy_w: u32,
+    copy_h: u32,
+    eye_idx: usize,
+    convergence_px: u32,
+) -> (CopyRegion, XrRect2Di) {
     let center_left = (src_w - copy_w) / 2;
     let max_margin = center_left.min(src_w.saturating_sub(center_left + copy_w));
     let shift = convergence_px.min(max_margin);
@@ -612,7 +628,121 @@ pub fn compute_vr_copy_and_subimage_for_eye(
             height: copy_h as i32,
         },
     };
-    Some((region, sub_rect))
+    (region, sub_rect)
+}
+
+/// Game vertical FOVs below this (degrees) are scope / zoom views: they keep filling the headset
+/// instead of being shown at their (tiny) true angular size.
+pub const TRUE_SIZE_MIN_GAME_VFOV: f32 = 30.0;
+
+/// Copy region for **True Size** mode: as much of the backbuffer as fits in the eye image
+/// (full height, full width when possible), centered, with the same per-eye convergence shift as
+/// [`compute_vr_copy_and_subimage_for_eye`]. The layer FOV then comes from [`true_size_fov`], so
+/// whatever part of the picture lies outside the headset's view is simply not visible.
+pub fn compute_true_size_copy_and_subimage(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    eye_idx: usize,
+    convergence_px: u32,
+) -> Option<(CopyRegion, XrRect2Di)> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let mut copy_w = src_w.min(dst_w);
+    let mut copy_h = src_h.min(dst_h);
+    if copy_w >= 2 {
+        copy_w &= !1;
+    }
+    if copy_h >= 2 {
+        copy_h &= !1;
+    }
+    Some(centered_region(src_w, src_h, dst_w, dst_h, copy_w, copy_h, eye_idx, convergence_px))
+}
+
+/// The angles a copied region of the game picture really covers, from the game's vertical FOV.
+///
+/// `src_h` is the backbuffer height the game's vertical FOV spans; `copy_w × copy_h` the pixels
+/// copied (centered). Pixels are square, so one pixel is `2·tan(vfov/2) / src_h` in tangent
+/// space. Returns `None` for an unknown, implausible or zoomed-in (scope) FOV, so the caller
+/// falls back to filling the headset view.
+pub fn true_size_fov(game_vfov_deg: f32, src_h: u32, copy_w: u32, copy_h: u32) -> Option<XrFovf> {
+    if !game_vfov_deg.is_finite()
+        || game_vfov_deg < TRUE_SIZE_MIN_GAME_VFOV
+        || game_vfov_deg > 170.0
+        || src_h == 0
+        || copy_w == 0
+        || copy_h == 0
+    {
+        return None;
+    }
+    let tan_half_v = libm_tan(game_vfov_deg.to_radians() * 0.5);
+    let per_px = 2.0 * tan_half_v / src_h as f32;
+    let half_w = libm_atan(per_px * copy_w as f32 * 0.5);
+    let half_h = libm_atan(per_px * copy_h as f32 * 0.5);
+    Some(XrFovf {
+        angle_left: -half_w,
+        angle_right: half_w,
+        angle_up: half_h,
+        angle_down: -half_h,
+    })
+}
+
+#[inline]
+fn libm_tan(x: f32) -> f32 {
+    libm::tanf(x)
+}
+
+#[inline]
+fn libm_atan(x: f32) -> f32 {
+    libm::atanf(x)
+}
+
+/// Flat-screen ("Screen View") sizes: the horizontal angle (degrees) the screen covers.
+pub const SCREEN_SIZE_SMALL_DEG: f32 = 45.0;
+pub const SCREEN_SIZE_MEDIUM_DEG: f32 = 60.0;
+pub const SCREEN_SIZE_LARGE_DEG: f32 = 75.0;
+/// Distance (metres) from the eyes to the flat screen.
+pub const SCREEN_DISTANCE_M: f32 = 2.0;
+
+/// Width and height (metres) of a flat screen at `distance_m` that covers `hfov_deg`
+/// horizontally and keeps the game picture's aspect (`aspect = width / height`).
+pub fn screen_quad_size(distance_m: f32, hfov_deg: f32, aspect: f32) -> (f32, f32) {
+    let d = if distance_m.is_finite() && distance_m > 0.1 { distance_m } else { SCREEN_DISTANCE_M };
+    let h = if hfov_deg.is_finite() { hfov_deg.clamp(20.0, 120.0) } else { SCREEN_SIZE_MEDIUM_DEG };
+    let a = if aspect.is_finite() && aspect > 0.2 { aspect } else { 16.0 / 9.0 };
+    let w = 2.0 * d * libm_tan(h.to_radians() * 0.5);
+    (w, w / a)
+}
+
+/// Where to put the flat screen: `distance_m` straight ahead of `head` (OpenXR: `+Y` up, `-Z`
+/// forward) at eye height, upright, turned only by the head's yaw so it never tilts or rolls,
+/// facing the viewer.
+pub fn screen_quad_pose(head: XrPosef, distance_m: f32) -> XrPosef {
+    let q = head.orientation;
+    // Forward = q * (0, 0, -1).
+    let fx = -2.0 * (q.x * q.z + q.w * q.y);
+    let fz = -(1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    let len = libm::sqrtf(fx * fx + fz * fz);
+    let (fx, fz) = if len.is_finite() && len > 1e-4 { (fx / len, fz / len) } else { (0.0, -1.0) };
+    // Yaw about +Y that turns (0, 0, -1) into (fx, 0, fz).
+    let yaw = libm::atan2f(-fx, -fz);
+    let half = yaw * 0.5;
+    let d = if distance_m.is_finite() && distance_m > 0.1 { distance_m } else { SCREEN_DISTANCE_M };
+    XrPosef {
+        orientation: XrQuaternionf {
+            x: 0.0,
+            y: libm::sinf(half),
+            z: 0.0,
+            w: libm::cosf(half),
+        },
+        position: XrVector3f {
+            x: head.position.x + fx * d,
+            y: head.position.y,
+            z: head.position.z + fz * d,
+        },
+    }
 }
 
 /// Selects the best OpenXR D3D12 swapchain format from `supported` given GTA VI's backbuffer
@@ -775,6 +905,7 @@ mod imp {
     };
     use crate::openxr::{
         center_eye_pose, evaluate_xr_pose, is_vdxr_name, XrCompositionLayerProjection,
+        XrCompositionLayerQuad, XrExtent2Df, XR_EYE_VISIBILITY_BOTH, XR_TYPE_COMPOSITION_LAYER_QUAD,
         XrCompositionLayerProjectionView, XrExtent2Di, XrFovf, XrFrameBeginInfo, XrFrameEndInfo,
         XrFrameState, XrFrameWaitInfo, XrGraphicsBindingD3D12KHR, XrGraphicsRequirementsD3D12KHR,
         XrLuid, XrOffset2Di, XrPoseQuality, XrPosef, XrRect2Di, XrSwapchainCreateInfo,
@@ -1200,6 +1331,13 @@ mod imp {
     static NATIVE_LOOK_SENS_X100: AtomicU32 = AtomicU32::new(100);
     /// User look-invert overrides: bit 0 = invert pitch, bit 1 = invert yaw.
     static NATIVE_LOOK_INVERT: AtomicU32 = AtomicU32::new(0);
+    /// True Size image mapping on/off and the game's vertical FOV (degrees x100, 0 = unknown).
+    static TRUE_SIZE_ENABLED: AtomicBool = AtomicBool::new(true);
+    static GAME_VFOV_X100: AtomicU32 = AtomicU32::new(0);
+    /// Screen View: the whole game picture on a flat screen in front of the player.
+    static SCREEN_VIEW_ON: AtomicBool = AtomicBool::new(false);
+    static SCREEN_HFOV_X100: AtomicU32 = AtomicU32::new(6000);
+    static SCREEN_REANCHOR: AtomicBool = AtomicBool::new(false);
     static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
     static REINIT_REQUESTED: AtomicBool = AtomicBool::new(false);
     static IN_PRESENT: AtomicBool = AtomicBool::new(false);
@@ -1690,6 +1828,8 @@ mod imp {
         height: u32,
         /// Exact non-black pixel rectangle written into this eye's swapchain image.
         last_image_rect: XrRect2Di,
+        /// True Size: the angles the last copied picture covers (`None` = fill the headset view).
+        last_true_fov: Option<XrFovf>,
     }
 
     struct ActiveXrD3d12 {
@@ -1697,6 +1837,10 @@ mod imp {
         session: u64,
         local_space: u64,
         eyes: [EyeSwapchain; 2],
+        /// Screen View swapchain (backbuffer-sized) and the screen's anchored pose.
+        screen: Option<EyeSwapchain>,
+        screen_pose: Option<XrPosef>,
+        screen_was_on: bool,
         frame_tracker: AerFrameTracker,
         session_state: i32,
         session_begun: bool,
@@ -2216,7 +2360,7 @@ mod imp {
             XR_SWAPCHAIN_FMT.store(chosen_fmt as i32, Ordering::Release);
 
             // 7. Create Left & Right eye XrSwapchains + enumerate ID3D12Resource* images.
-            let mut create_eye = || -> Result<EyeSwapchain, String> {
+            let create_swapchain = |sc_w: u32, sc_h: u32| -> Result<EyeSwapchain, String> {
                 let mut sc_ci = XrSwapchainCreateInfo {
                     ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
                     next: core::ptr::null(),
@@ -2225,8 +2369,8 @@ mod imp {
                         | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
                     format: chosen_fmt,
                     sample_count: 1,
-                    width: eye_w,
-                    height: eye_h,
+                    width: sc_w,
+                    height: sc_h,
                     face_count: 1,
                     array_size: 1,
                     mip_count: 1,
@@ -2274,19 +2418,20 @@ mod imp {
                 Ok(EyeSwapchain {
                     handle: sc_handle,
                     images: texs,
-                    width: eye_w,
-                    height: eye_h,
+                    width: sc_w,
+                    height: sc_h,
                     last_image_rect: XrRect2Di {
                         offset: XrOffset2Di { x: 0, y: 0 },
                         extent: XrExtent2Di {
-                            width: eye_w as i32,
-                            height: eye_h as i32,
+                            width: sc_w as i32,
+                            height: sc_h as i32,
                         },
                     },
+                    last_true_fov: None,
                 })
             };
 
-            let left_eye = match create_eye() {
+            let left_eye = match create_swapchain(eye_w, eye_h) {
                 Ok(e) => e,
                 Err(msg) => {
                     let _ = pfn_destroy_space(local_space);
@@ -2294,7 +2439,7 @@ mod imp {
                     return fail_inst(false, msg);
                 }
             };
-            let right_eye = match create_eye() {
+            let right_eye = match create_swapchain(eye_w, eye_h) {
                 Ok(e) => e,
                 Err(msg) => {
                     let _ = pfn_destroy_swapchain(left_eye.handle);
@@ -2304,8 +2449,23 @@ mod imp {
                 }
             };
 
+            // 7b. Screen View swapchain sized like the backbuffer (optional: without it, Screen
+            //     View is unavailable and everything else works as before).
+            let screen = swapchain_get_desc1(swapchain)
+                .filter(|d| (64..=4096).contains(&d.width) && (64..=4096).contains(&d.height))
+                .and_then(|d| match create_swapchain(d.width & !1, d.height & !1) {
+                    Ok(sc) => Some(sc),
+                    Err(msg) => {
+                        viper::log!("viper-vr[d3d12]: Screen View unavailable ({msg})");
+                        None
+                    }
+                });
+
             // 8. Create our own D3D12 copy CommandAllocator + CommandList + Fence + Event.
             let Some(cmd_alloc) = device_create_command_allocator(device) else {
+                if let Some(ref sc) = screen {
+                    let _ = pfn_destroy_swapchain(sc.handle);
+                }
                 let _ = pfn_destroy_swapchain(right_eye.handle);
                 let _ = pfn_destroy_swapchain(left_eye.handle);
                 let _ = pfn_destroy_space(local_space);
@@ -2314,6 +2474,9 @@ mod imp {
             };
             let Some(cmd_list) = device_create_command_list(device, cmd_alloc) else {
                 com_release(cmd_alloc);
+                if let Some(ref sc) = screen {
+                    let _ = pfn_destroy_swapchain(sc.handle);
+                }
                 let _ = pfn_destroy_swapchain(right_eye.handle);
                 let _ = pfn_destroy_swapchain(left_eye.handle);
                 let _ = pfn_destroy_space(local_space);
@@ -2325,6 +2488,9 @@ mod imp {
             let Some(fence) = device_create_fence(device) else {
                 com_release(cmd_list);
                 com_release(cmd_alloc);
+                if let Some(ref sc) = screen {
+                    let _ = pfn_destroy_swapchain(sc.handle);
+                }
                 let _ = pfn_destroy_swapchain(right_eye.handle);
                 let _ = pfn_destroy_swapchain(left_eye.handle);
                 let _ = pfn_destroy_space(local_space);
@@ -2336,6 +2502,9 @@ mod imp {
                 com_release(fence);
                 com_release(cmd_list);
                 com_release(cmd_alloc);
+                if let Some(ref sc) = screen {
+                    let _ = pfn_destroy_swapchain(sc.handle);
+                }
                 let _ = pfn_destroy_swapchain(right_eye.handle);
                 let _ = pfn_destroy_swapchain(left_eye.handle);
                 let _ = pfn_destroy_space(local_space);
@@ -2365,6 +2534,9 @@ mod imp {
                 session,
                 local_space,
                 eyes: [left_eye, right_eye],
+                screen,
+                screen_pose: None,
+                screen_was_on: false,
                 frame_tracker: AerFrameTracker::new(),
                 session_state: XR_SESSION_STATE_IDLE,
                 session_begun: false,
@@ -2550,7 +2722,7 @@ mod imp {
             };
             b_count += 1;
 
-            let mut copy_ops: [(usize, *mut c_void, CopyRegion, XrRect2Di); 2] = [(
+            let mut copy_ops: [(usize, *mut c_void, CopyRegion, XrRect2Di, Option<XrFovf>); 2] = [(
                 0,
                 core::ptr::null_mut(),
                 CopyRegion {
@@ -2559,6 +2731,7 @@ mod imp {
                     dst_y: 0,
                 },
                 XrRect2Di::default(),
+                None,
             ); 2];
             let mut copy_count = 0usize;
 
@@ -2586,10 +2759,30 @@ mod imp {
                 } else {
                     0
                 };
-                let Some((region, sub_rect)) = compute_vr_copy_and_subimage_for_eye(
-                    src_w, src_h, eye.width, eye.height, eye_idx, conv_px,
-                ) else {
+                let game_vfov = (GAME_VFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
+                let true_size = TRUE_SIZE_ENABLED.load(Ordering::Relaxed)
+                    && true_size_fov(game_vfov, src_h, 2, 2).is_some();
+                let regions = if true_size {
+                    compute_true_size_copy_and_subimage(
+                        src_w, src_h, eye.width, eye.height, eye_idx, conv_px,
+                    )
+                } else {
+                    compute_vr_copy_and_subimage_for_eye(
+                        src_w, src_h, eye.width, eye.height, eye_idx, conv_px,
+                    )
+                };
+                let Some((region, sub_rect)) = regions else {
                     continue;
+                };
+                let layer_fov = if true_size {
+                    true_size_fov(
+                        game_vfov,
+                        src_h,
+                        region.src_box.right - region.src_box.left,
+                        region.src_box.bottom - region.src_box.top,
+                    )
+                } else {
+                    None
                 };
                 pre_barriers[b_count].transition = D3D12ResourceTransitionBarrier {
                     resource: dst_tex,
@@ -2604,7 +2797,7 @@ mod imp {
                     state_after: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 };
                 b_count += 1;
-                copy_ops[copy_count] = (eye_idx, dst_tex, region, sub_rect);
+                copy_ops[copy_count] = (eye_idx, dst_tex, region, sub_rect, layer_fov);
                 copy_count += 1;
             }
 
@@ -2622,7 +2815,7 @@ mod imp {
                 subresource_index: 0,
                 _union_pad: [0; 7],
             };
-            for &(eye_idx, dst_tex, region, sub_rect) in &copy_ops[..copy_count] {
+            for &(eye_idx, dst_tex, region, sub_rect, layer_fov) in &copy_ops[..copy_count] {
                 let dst_loc = D3D12TextureCopyLocation {
                     resource: dst_tex,
                     type_: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -2639,6 +2832,7 @@ mod imp {
                     &region.src_box,
                 );
                 self.eyes[eye_idx].last_image_rect = sub_rect;
+                self.eyes[eye_idx].last_true_fov = layer_fov;
             }
 
             cmd_list_resource_barriers(self.cmd_list, &post_barriers[..b_count]);
@@ -2766,6 +2960,27 @@ mod imp {
                 }
             }
 
+            // 3b. Screen View: the whole game picture on a flat screen (menus, map, HUD).
+            let screen_on = SCREEN_VIEW_ON.load(Ordering::Acquire) && self.screen.is_some();
+            if screen_on && frame_state.should_render != 0 && loc_res >= 0 && view_count >= 1 {
+                let reanchor = SCREEN_REANCHOR.swap(false, Ordering::AcqRel);
+                if !self.screen_was_on || reanchor || self.screen_pose.is_none() {
+                    let n = (view_count as usize).min(2);
+                    let poses = [views[0].pose, views[1].pose];
+                    if let Some(center) = center_eye_pose(&poses[..n]) {
+                        self.screen_pose = Some(screen_quad_pose(center, SCREEN_DISTANCE_M));
+                    }
+                }
+                self.screen_was_on = true;
+                if let Some(pose) = self.screen_pose {
+                    if self.submit_screen(swapchain, queue, &frame_state, pose) {
+                        return FrameResult::Submitted;
+                    }
+                }
+            } else if !screen_on {
+                self.screen_was_on = false;
+            }
+
             // 4. Render / submit swapchains if runtime wants a frame and we have 2 stereo views.
             let mut submitted_layer = false;
             if frame_state.should_render != 0 && loc_res >= 0 && view_count == 2 {
@@ -2844,10 +3059,13 @@ mod imp {
                         for &(eye_idx, _) in &acquired[..acq_count] {
                             let _ = (self.pfn_release_image)(self.eyes[eye_idx].handle, &rel_info);
                             if copied {
+                                let fov = self.eyes[eye_idx]
+                                    .last_true_fov
+                                    .unwrap_or(views[eye_idx].fov);
                                 self.frame_tracker.record_eye_rendered(
                                     eye_idx,
                                     scaled_poses[eye_idx],
-                                    views[eye_idx].fov,
+                                    fov,
                                 );
                             }
                         }
@@ -2932,6 +3150,181 @@ mod imp {
             FrameResult::Submitted
         }
 
+        /// Copies the whole backbuffer into the Screen View swapchain and submits it as one flat
+        /// quad layer. Returns `false` (nothing submitted) on any failure, so the caller falls
+        /// back to the normal stereo path for this frame.
+        unsafe fn submit_screen(
+            &mut self,
+            swapchain: *mut c_void,
+            queue: *mut c_void,
+            frame_state: &XrFrameState,
+            pose: XrPosef,
+        ) -> bool {
+            let Some(screen) = self.screen.as_ref() else {
+                return false;
+            };
+            let (sc_handle, sc_w, sc_h) = (screen.handle, screen.width, screen.height);
+            let acq_info = XrSwapchainImageAcquireInfo {
+                ty: XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO,
+                next: core::ptr::null(),
+            };
+            let wait_img_info = XrSwapchainImageWaitInfo {
+                ty: XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
+                next: core::ptr::null(),
+                timeout: XR_WAIT_IMAGE_TIMEOUT_NS,
+            };
+            let rel_info = XrSwapchainImageReleaseInfo {
+                ty: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO,
+                next: core::ptr::null(),
+            };
+            let bb_idx = swapchain3_current_backbuffer_index(swapchain);
+            let Some(backbuffer) = swapchain_get_buffer(swapchain, bb_idx) else {
+                return false;
+            };
+            let mut img_idx: u32 = 0;
+            if (self.pfn_acquire_image)(sc_handle, &acq_info, &mut img_idx) < 0 {
+                com_release(backbuffer);
+                return false;
+            }
+            if (self.pfn_wait_image)(sc_handle, &wait_img_info) < 0 {
+                let _ = (self.pfn_release_image)(sc_handle, &rel_info);
+                com_release(backbuffer);
+                return false;
+            }
+            let dst_tex = self
+                .screen
+                .as_ref()
+                .and_then(|sc| sc.images.get(img_idx as usize).copied())
+                .unwrap_or(core::ptr::null_mut());
+            let copied = if dst_tex.is_null() {
+                None
+            } else {
+                self.copy_backbuffer_full(queue, backbuffer, dst_tex, sc_w, sc_h)
+            };
+            let _ = (self.pfn_release_image)(sc_handle, &rel_info);
+            com_release(backbuffer);
+            let Some(rect) = copied else {
+                return false;
+            };
+
+            let hfov = (SCREEN_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
+            let aspect = rect.extent.width as f32 / (rect.extent.height.max(1) as f32);
+            let (w, h) = screen_quad_size(SCREEN_DISTANCE_M, hfov, aspect);
+            let quad = XrCompositionLayerQuad {
+                ty: XR_TYPE_COMPOSITION_LAYER_QUAD,
+                next: core::ptr::null(),
+                layer_flags: 0,
+                space: self.local_space,
+                eye_visibility: XR_EYE_VISIBILITY_BOTH,
+                sub_image: XrSwapchainSubImage {
+                    swapchain: sc_handle,
+                    image_rect: rect,
+                    image_array_index: 0,
+                },
+                pose,
+                size: XrExtent2Df { width: w, height: h },
+            };
+            let layer_ptrs: [*const c_void; 1] =
+                [(&quad as *const XrCompositionLayerQuad).cast()];
+            let end_info = XrFrameEndInfo {
+                ty: XR_TYPE_FRAME_END_INFO,
+                next: core::ptr::null(),
+                display_time: frame_state.predicted_display_time,
+                environment_blend_mode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
+                layer_count: 1,
+                layers: layer_ptrs.as_ptr(),
+            };
+            (self.pfn_end_frame)(self.session, &end_info) >= 0
+        }
+
+        /// Copies as much of the backbuffer as fits (centered) into `dst_tex` (`dst_w × dst_h`)
+        /// and returns the written rectangle.
+        unsafe fn copy_backbuffer_full(
+            &mut self,
+            queue: *mut c_void,
+            backbuffer: *mut c_void,
+            dst_tex: *mut c_void,
+            dst_w: u32,
+            dst_h: u32,
+        ) -> Option<XrRect2Di> {
+            let src_desc = resource_get_desc(backbuffer);
+            let src_w = src_desc.width.min(u32::MAX as u64) as u32;
+            let src_h = src_desc.height;
+            let xr_fmt = XR_SWAPCHAIN_FMT.load(Ordering::Relaxed) as u32;
+            if !formats_copy_compatible(src_desc.format, xr_fmt) {
+                return None;
+            }
+            let region = compute_copy_region(src_w, src_h, dst_w, dst_h)?;
+            self.wait_gpu_copy(100);
+            if cmd_alloc_reset(self.cmd_alloc) < 0 || cmd_list_reset(self.cmd_list, self.cmd_alloc) < 0 {
+                return None;
+            }
+            let barrier = |res: *mut c_void, before: u32, after: u32| D3D12ResourceBarrier {
+                type_: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                flags: 0,
+                transition: D3D12ResourceTransitionBarrier {
+                    resource: res,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: before,
+                    state_after: after,
+                },
+            };
+            let pre = [
+                barrier(backbuffer, D3D12_RESOURCE_STATE_COMMON_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                barrier(dst_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+            ];
+            let post = [
+                barrier(backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON_PRESENT),
+                barrier(dst_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ];
+            cmd_list_resource_barriers(self.cmd_list, &pre);
+            let src_loc = D3D12TextureCopyLocation {
+                resource: backbuffer,
+                type_: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                _pad0: 0,
+                subresource_index: 0,
+                _union_pad: [0; 7],
+            };
+            let dst_loc = D3D12TextureCopyLocation {
+                resource: dst_tex,
+                type_: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                _pad0: 0,
+                subresource_index: 0,
+                _union_pad: [0; 7],
+            };
+            cmd_list_copy_texture_region(
+                self.cmd_list,
+                &dst_loc,
+                region.dst_x,
+                region.dst_y,
+                &src_loc,
+                &region.src_box,
+            );
+            cmd_list_resource_barriers(self.cmd_list, &post);
+            if cmd_list_close(self.cmd_list) < 0 {
+                return None;
+            }
+            let orig_exec = ORIG_EXECUTE_COMMAND_LISTS.load(Ordering::Acquire);
+            if orig_exec == 0 {
+                return None;
+            }
+            let exec: ExecuteCommandListsFn = core::mem::transmute(orig_exec);
+            let list_ptr = self.cmd_list;
+            exec(queue, 1, &list_ptr);
+            self.fence_val = self.fence_val.wrapping_add(1);
+            let _ = queue_signal(queue, self.fence, self.fence_val);
+            Some(XrRect2Di {
+                offset: XrOffset2Di {
+                    x: region.dst_x as i32,
+                    y: region.dst_y as i32,
+                },
+                extent: XrExtent2Di {
+                    width: (region.src_box.right - region.src_box.left) as i32,
+                    height: (region.src_box.bottom - region.src_box.top) as i32,
+                },
+            })
+        }
+
         unsafe fn close(&mut self) {
             self.wait_gpu_copy(200);
             if !self.fence_event.is_null() {
@@ -2950,7 +3343,7 @@ mod imp {
                 com_release(self.cmd_alloc);
                 self.cmd_alloc = core::ptr::null_mut();
             }
-            for eye in &mut self.eyes {
+            for eye in self.eyes.iter_mut().chain(self.screen.iter_mut()) {
                 if eye.handle != XR_NULL_HANDLE {
                     let _ = (self.pfn_destroy_swapchain)(eye.handle);
                     eye.handle = XR_NULL_HANDLE;
@@ -3262,6 +3655,31 @@ mod imp {
         }
     }
 
+    /// True Size image mapping: show the game picture at the angular size it was rendered with.
+    /// `game_vfov_deg` is the game's current vertical FOV (`0` or unknown = fill the headset).
+    pub fn set_image_mapping(true_size: bool, game_vfov_deg: f32) {
+        TRUE_SIZE_ENABLED.store(true_size, Ordering::Relaxed);
+        let x100 = if game_vfov_deg.is_finite() && game_vfov_deg > 0.0 && game_vfov_deg < 179.0 {
+            (game_vfov_deg * 100.0 + 0.5) as u32
+        } else {
+            0
+        };
+        GAME_VFOV_X100.store(x100, Ordering::Relaxed);
+    }
+
+    /// Screen View on/off and its size (horizontal degrees). Turning it on places the screen
+    /// straight ahead of the current head direction.
+    pub fn set_screen_view(on: bool, hfov_deg: f32) {
+        let h = if hfov_deg.is_finite() { hfov_deg.clamp(20.0, 120.0) } else { SCREEN_SIZE_MEDIUM_DEG };
+        SCREEN_HFOV_X100.store((h * 100.0 + 0.5) as u32, Ordering::Relaxed);
+        SCREEN_VIEW_ON.store(on, Ordering::Release);
+    }
+
+    /// Re-places the Screen View screen straight ahead of the current head direction.
+    pub fn reanchor_screen() {
+        SCREEN_REANCHOR.store(true, Ordering::Release);
+    }
+
     pub fn reset_look_delta() {
         with_spinlock(&LOOK_LOCK, || unsafe {
             (*LOOK_TRACKER.0.get()).reset();
@@ -3415,6 +3833,12 @@ mod imp {
 
     pub fn reset_look_delta() {}
 
+    pub fn set_image_mapping(_true_size: bool, _game_vfov_deg: f32) {}
+
+    pub fn set_screen_view(_on: bool, _hfov_deg: f32) {}
+
+    pub fn reanchor_screen() {}
+
     pub fn inject_external_look_pose(_yaw_rad: f32, _pitch_rad: f32, _sensitivity: f32) {}
 
     pub fn aer_next_eye_right() -> bool {
@@ -3440,6 +3864,8 @@ mod imp {
 
 pub use imp::{
     aer_next_eye_right, has_fatal_xr_error, inject_external_look_pose, install_hooks,
-    latest_pose_sample, poll_release_native_fp_key, request_reinit, reset_look_delta, set_active,
-    set_anti_blur_mode, set_native_look, set_native_look_invert, set_stereo_depth, shutdown, snapshot, tap_native_fp_key,
+    latest_pose_sample, poll_release_native_fp_key, reanchor_screen, request_reinit,
+    reset_look_delta, set_active, set_anti_blur_mode, set_image_mapping,
+    set_native_look, set_native_look_invert, set_screen_view, set_stereo_depth, shutdown, snapshot,
+    tap_native_fp_key,
 };
