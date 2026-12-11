@@ -172,6 +172,10 @@ const K_HUD_INSET: &str = "vr.hud_inset";
 /// The player's own safe zone (`x,y`), kept while ours is in place; given back when VR goes off,
 /// on unload, and at the next start after a crash.
 const K_HUD_INSET_SAVED: &str = "vr.hud_inset_saved";
+/// HUD Distance (0.3.17+): metres to the HUD layer / panels (`1.0`, `1.5`, `2.5`, `4.0`).
+const K_HUD_DISTANCE: &str = "vr.hud_distance";
+/// Comfort Screen (0.3.17+): `off`, `90`, `80` or `70` (percent of the headset view).
+const K_COMFORT_SCREEN: &str = "vr.comfort_screen";
 
 // --- Configuration ---------------------------------------------------------------------------------
 
@@ -454,6 +458,8 @@ enum HudPlacement {
     FollowHead,
     /// Fixed straight ahead (where you faced when it was turned on or at the last Recenter).
     FixedAhead,
+    /// Follows the head a little behind it: head jitter is smoothed out, a turn brings it along.
+    FollowSlowly,
 }
 
 impl HudPlacement {
@@ -461,6 +467,7 @@ impl HudPlacement {
         match self {
             HudPlacement::FollowHead => "Follow Head",
             HudPlacement::FixedAhead => "Fixed Ahead",
+            HudPlacement::FollowSlowly => "Follow Slowly",
         }
     }
 
@@ -468,6 +475,7 @@ impl HudPlacement {
         match self {
             HudPlacement::FollowHead => "follow_head",
             HudPlacement::FixedAhead => "fixed_ahead",
+            HudPlacement::FollowSlowly => "follow_slowly",
         }
     }
 
@@ -475,15 +483,106 @@ impl HudPlacement {
         match s.trim() {
             "follow_head" => Some(HudPlacement::FollowHead),
             "fixed_ahead" => Some(HudPlacement::FixedAhead),
+            "follow_slowly" => Some(HudPlacement::FollowSlowly),
             _ => None,
         }
     }
 
     fn next(self) -> Self {
         match self {
-            HudPlacement::FollowHead => HudPlacement::FixedAhead,
+            HudPlacement::FollowHead => HudPlacement::FollowSlowly,
+            HudPlacement::FollowSlowly => HudPlacement::FixedAhead,
             HudPlacement::FixedAhead => HudPlacement::FollowHead,
         }
+    }
+
+    /// The compositor's placement value.
+    fn code(self) -> u32 {
+        match self {
+            HudPlacement::FollowHead => vr_d3d12::HUD_PLACE_FOLLOW,
+            HudPlacement::FixedAhead => vr_d3d12::HUD_PLACE_FIXED,
+            HudPlacement::FollowSlowly => vr_d3d12::HUD_PLACE_LAGGED,
+        }
+    }
+}
+
+/// HUD Distance: how far away the HUD layer / panels float (metres). Their angular size (HUD
+/// Size) stays the same; farther means the eyes converge less, which is easier to read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HudDistance(f32);
+
+impl Default for HudDistance {
+    fn default() -> Self {
+        HudDistance(vr_d3d12::HUD_DISTANCE_M)
+    }
+}
+
+const HUD_DISTANCE_STEPS: [f32; 4] = [1.0, 1.5, 2.5, 4.0];
+
+impl HudDistance {
+    fn as_str(self) -> String {
+        format!("{:.1}", self.0)
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let v: f32 = s.trim().parse().ok()?;
+        HUD_DISTANCE_STEPS.iter().find(|d| libm::fabsf(**d - v) < 0.05).map(|d| HudDistance(*d))
+    }
+
+    fn next(self) -> Self {
+        let i = HUD_DISTANCE_STEPS.iter().position(|d| libm::fabsf(*d - self.0) < 0.05).unwrap_or(0);
+        HudDistance(HUD_DISTANCE_STEPS[(i + 1) % HUD_DISTANCE_STEPS.len()])
+    }
+
+    fn label(self) -> String {
+        format!("{:.1} m", self.0)
+    }
+}
+
+/// Comfort Screen: the whole game picture fitted into a part of the headset view (`None` = off,
+/// the picture mapped as before). For runtimes where the HUD is part of the picture (LarpCity):
+/// the HUD corners come inside the comfortable view, at the cost of a smaller picture.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct ComfortScreen(Option<f32>);
+
+const COMFORT_SCREEN_STEPS: [Option<f32>; 4] = [None, Some(0.90), Some(0.80), Some(0.70)];
+
+impl ComfortScreen {
+    fn as_str(self) -> String {
+        match self.0 {
+            None => String::from("off"),
+            Some(v) => format!("{:.0}", v * 100.0),
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s == "off" {
+            return Some(ComfortScreen(None));
+        }
+        let pct: f32 = s.parse().ok()?;
+        COMFORT_SCREEN_STEPS
+            .iter()
+            .flatten()
+            .find(|v| libm::fabsf(**v * 100.0 - pct) < 0.5)
+            .map(|v| ComfortScreen(Some(*v)))
+    }
+
+    fn next(self) -> Self {
+        let i = COMFORT_SCREEN_STEPS.iter().position(|v| *v == self.0).unwrap_or(0);
+        ComfortScreen(COMFORT_SCREEN_STEPS[(i + 1) % COMFORT_SCREEN_STEPS.len()])
+    }
+
+    fn label(self) -> String {
+        match self.0 {
+            None => String::from("Off"),
+            Some(v) => format!("{:.0}%", v * 100.0),
+        }
+    }
+
+    /// The compositor's scale (`1.0` = off).
+    fn scale(self) -> f32 {
+        self.0.unwrap_or(1.0)
     }
 }
 
@@ -790,6 +889,10 @@ struct VrConfig {
     hud_layer: HudLayer,
     /// HUD Inset: the game's safe zone while VR is on.
     hud_inset: HudInset,
+    /// HUD Distance: metres to the HUD layer / panels.
+    hud_distance: HudDistance,
+    /// Comfort Screen: the whole picture in a part of the view.
+    comfort_screen: ComfortScreen,
 }
 
 impl Default for VrConfig {
@@ -826,6 +929,8 @@ impl Default for VrConfig {
             hud_placement: HudPlacement::FollowHead,
             hud_layer: HudLayer::Auto,
             hud_inset: HudInset(Some(0.75)),
+            hud_distance: HudDistance(vr_d3d12::HUD_DISTANCE_M),
+            comfort_screen: ComfortScreen(None),
         }
     }
 }
@@ -997,6 +1102,12 @@ impl VrConfig {
         if let Some(v) = store.get(K_HUD_INSET).as_deref().and_then(HudInset::parse) {
             self.hud_inset = v;
         }
+        if let Some(v) = store.get(K_HUD_DISTANCE).as_deref().and_then(HudDistance::parse) {
+            self.hud_distance = v;
+        }
+        if let Some(v) = store.get(K_COMFORT_SCREEN).as_deref().and_then(ComfortScreen::parse) {
+            self.comfort_screen = v;
+        }
         *self = self.clamped();
     }
 
@@ -1044,6 +1155,8 @@ impl VrConfig {
         let _ = store.set(K_HUD_PLACEMENT, self.hud_placement.as_str());
         let _ = store.set(K_HUD_LAYER, self.hud_layer.as_str());
         let _ = store.set(K_HUD_INSET, self.hud_inset.as_str());
+        let _ = store.set(K_HUD_DISTANCE, self.hud_distance.as_str());
+        let _ = store.set(K_COMFORT_SCREEN, self.comfort_screen.as_str());
     }
 
     /// Half-IPD in metres scaled by `depth_scale` (for AER left/right eye offset).
@@ -1802,8 +1915,10 @@ fn sync_screen_view(shared: &Shared) {
     vr_d3d12::set_hud_view(
         hud_view_wanted(&st),
         cfg.hud_size.hfov_deg(),
-        cfg.hud_placement == HudPlacement::FixedAhead,
+        cfg.hud_placement.code(),
+        cfg.hud_distance.0,
     );
+    vr_d3d12::set_comfort_screen(if cfg.enabled { cfg.comfort_screen.scale() } else { 1.0 });
     // True Size only in live play: cutscenes, death and the vehicle yield keep filling the view.
     let game_vfov = if st.paused_reason != PauseReason::None {
         0.0
@@ -2690,10 +2805,16 @@ impl VrMenu {
                 .description("How wide the HUD layer is, or how far the HUD panels sit from the centre of your view: Small 45°, Medium 55°, Large 65° wide. Larger is easier to read, smaller is easier to see without moving your eyes."),
             Row::action("HUD Placement")
                 .detail(cfg.hud_placement.label())
-                .description("Follow Head keeps the HUD in the same place in your view. Fixed Ahead leaves it straight ahead (Recenter moves it to where you look)."),
+                .description("Follow Head keeps the HUD in the same place in your view. Follow Slowly follows your head a little behind it, so small head movements do not shake it. Fixed Ahead leaves it straight ahead (Recenter moves it to where you look)."),
             Row::action("HUD Inset")
                 .detail(cfg.hud_inset.label())
                 .description("Pulls the game's own HUD (minimap, notifications, help text, subtitles) in from the edges of the picture while VR is on, using the game's Safe Zone: 90%, 80%, 75% or 70% of the picture (70% is the smallest the game accepts). Game: the HUD where the game puts it. Works on every runtime. Your own Safe Zone setting comes back when VR is off."),
+            Row::action("HUD Distance")
+                .detail(cfg.hud_distance.label())
+                .description("How far away the HUD Layer and HUD Panels float: 1.0, 1.5, 2.5 or 4.0 m. They keep the same size in your view (HUD Size); farther away the eyes relax more and the HUD sits closer to the depth of the scene. Has no effect on the HUD that is part of the picture (LarpCity): use HUD Inset and Comfort Screen there."),
+            Row::action("Comfort Screen")
+                .detail(cfg.comfort_screen.label())
+                .description("Shows the whole game picture smaller, on 90%, 80% or 70% of your headset view with black around it, so the picture's corners (and a HUD that is part of the picture, as on LarpCity) come inside the comfortable view. Use with HUD Inset. The picture no longer turns 1:1 with your head, which some people find less comfortable: try 90% first. Off: the picture as set by Image Size."),
         ];
         Page::new(PAGE_MAIN, format!("VIper VR v{MOD_VERSION}"), rows)
     }
@@ -3112,6 +3233,14 @@ impl MenuHandler for VrMenu {
                 31 => {
                     self.update_config(g, menu, |c| c.hud_inset = c.hud_inset.next());
                     sync_hud_inset(g, &self.shared);
+                }
+                32 => {
+                    self.update_config(g, menu, |c| c.hud_distance = c.hud_distance.next());
+                    sync_screen_view(&self.shared);
+                }
+                33 => {
+                    self.update_config(g, menu, |c| c.comfort_screen = c.comfort_screen.next());
+                    sync_screen_view(&self.shared);
                 }
                 _ => {}
             },
@@ -3536,9 +3665,9 @@ mod tests {
             assert_eq!(HudSize::parse(sz.as_str()), Some(sz));
             assert_eq!(sz.next().next().next(), sz);
         }
-        for pl in [HudPlacement::FollowHead, HudPlacement::FixedAhead] {
+        for pl in [HudPlacement::FollowHead, HudPlacement::FixedAhead, HudPlacement::FollowSlowly] {
             assert_eq!(HudPlacement::parse(pl.as_str()), Some(pl));
-            assert_eq!(pl.next().next(), pl);
+            assert_eq!(pl.next().next().next(), pl);
         }
         for md in [HudMode::Off, HudMode::Peek, HudMode::Always] {
             assert_eq!(HudMode::parse(md.as_str()), Some(md));
@@ -4711,7 +4840,7 @@ mod tests {
             shared: Rc::new(RefCell::new(VrState::default())),
         };
         let main = menu.main_page(0);
-        assert_eq!(main.rows.len(), 32);
+        assert_eq!(main.rows.len(), 34);
 
         // HUD Inset: 75% by default, cycles Game -> 90 -> 80 -> 75 -> 70 -> Game, store round trip.
         assert_eq!(def.hud_inset, HudInset(Some(0.75)));
@@ -4724,6 +4853,39 @@ mod tests {
         }
         assert_eq!(seen, ["90%", "80%", "75%", "70%", "Game"]);
         assert_eq!(HudInset::parse("65"), None);
+
+        // HUD Distance: 1.5 m by default (unchanged), cycles 1.5 -> 2.5 -> 4.0 -> 1.0 -> 1.5.
+        assert_eq!(def.hud_distance, HudDistance(1.5));
+        let mut d = def.hud_distance;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            d = d.next();
+            seen.push(d.label());
+            assert_eq!(HudDistance::parse(&d.as_str()), Some(d));
+        }
+        assert_eq!(seen, ["2.5 m", "4.0 m", "1.0 m", "1.5 m"]);
+        assert_eq!(HudDistance::parse("3.0"), None);
+
+        // Comfort Screen: Off by default (unchanged picture), cycles Off -> 90 -> 80 -> 70 -> Off.
+        assert_eq!(def.comfort_screen, ComfortScreen(None));
+        assert_eq!(def.comfort_screen.scale(), 1.0);
+        let mut c = def.comfort_screen;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            c = c.next();
+            seen.push(c.label());
+            assert_eq!(ComfortScreen::parse(&c.as_str()), Some(c));
+        }
+        assert_eq!(seen, ["90%", "80%", "70%", "Off"]);
+        assert_eq!(ComfortScreen::parse("50"), None);
+
+        // HUD Placement: three choices, each round-trips.
+        let mut pl = HudPlacement::FollowHead;
+        for _ in 0..3 {
+            pl = pl.next();
+            assert_eq!(HudPlacement::parse(pl.as_str()), Some(pl));
+        }
+        assert_eq!(pl, HudPlacement::FollowHead);
 
         // Invert Pitch / Invert Yaw default OFF and flip only their own axis.
         assert!(!def.invert_pitch && !def.invert_yaw);
@@ -4738,5 +4900,112 @@ mod tests {
         let fp_fov_page = menu.native_fp_fov_page();
         assert_eq!(fp_fov_page.id, PAGE_NATIVE_FP_FOV);
         assert_eq!(fp_fov_page.rows.len(), NATIVE_FP_FOV_PRESETS.len() + 4);
+    }
+
+    fn sym_fov(h_deg: f32, v_deg: f32) -> crate::openxr::XrFovf {
+        let (h, v) = ((h_deg * 0.5).to_radians(), (v_deg * 0.5).to_radians());
+        crate::openxr::XrFovf { angle_left: -h, angle_right: h, angle_up: v, angle_down: -v }
+    }
+
+    #[test]
+    fn comfort_screen_fits_whole_picture_in_part_of_the_view() {
+        use crate::vr_d3d12::{common_half_tangents, comfort_screen_fov, true_size_fov};
+        let ap = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // Canted, asymmetric eyes: the shared view is the smaller side of each eye.
+        let l = crate::openxr::XrFovf {
+            angle_left: -50f32.to_radians(),
+            angle_right: 40f32.to_radians(),
+            angle_up: 44f32.to_radians(),
+            angle_down: -48f32.to_radians(),
+        };
+        let r = crate::openxr::XrFovf {
+            angle_left: -40f32.to_radians(),
+            angle_right: 50f32.to_radians(),
+            angle_up: 42f32.to_radians(),
+            angle_down: -46f32.to_radians(),
+        };
+        let (hw, hh) = common_half_tangents(&[l, r]).unwrap();
+        assert!(ap(hw, 40f32.to_radians().tan()));
+        assert!(ap(hh, 42f32.to_radians().tan()));
+        assert!(common_half_tangents(&[]).is_none());
+        assert!(common_half_tangents(&[sym_fov(0.0, 90.0)]).is_none());
+
+        // 16:9 picture in a 90x90 view at 80%: width-limited, tangent width 0.8, aspect kept,
+        // centred (symmetric), so both eyes get the same angles.
+        let view = common_half_tangents(&[sym_fov(90.0, 90.0)]).unwrap();
+        let f = comfort_screen_fov(view, 0.8, 1920, 1080, None).unwrap();
+        assert!(ap(f.angle_right.tan(), 0.8));
+        assert!(ap(f.angle_up.tan(), 0.8 * 1080.0 / 1920.0));
+        assert!(ap(f.angle_left, -f.angle_right) && ap(f.angle_down, -f.angle_up));
+        // The picture's corner (where the HUD is) is now inside 80% of the view on both axes.
+        assert!(f.angle_right.tan() <= 0.8 * view.0 + 1e-5 && f.angle_up.tan() <= 0.8 * view.1 + 1e-5);
+        // A tall picture is height-limited.
+        let t = comfort_screen_fov(view, 0.7, 1000, 2000, None).unwrap();
+        assert!(ap(t.angle_up.tan(), 0.7) && ap(t.angle_right.tan(), 0.35));
+        // Smaller scale = smaller picture; scale is clamped to 50%..100%.
+        let f9 = comfort_screen_fov(view, 0.9, 1920, 1080, None).unwrap();
+        let f7 = comfort_screen_fov(view, 0.7, 1920, 1080, None).unwrap();
+        assert!(f7.angle_right < f.angle_right && f.angle_right < f9.angle_right);
+        let tiny = comfort_screen_fov(view, 0.1, 1920, 1080, None).unwrap();
+        assert!(ap(tiny.angle_right.tan(), 0.5));
+
+        // True Size wider than the comfort screen (59° vfov, 16:9 = ~94° wide): shrunk.
+        let ts = true_size_fov(59.0, 1080, 1832, 1080).unwrap();
+        let c = comfort_screen_fov(view, 0.8, 1832, 1080, Some(ts)).unwrap();
+        assert!(c.angle_right < ts.angle_right);
+        // True Size already smaller (narrow game FOV): never enlarged.
+        let narrow = true_size_fov(35.0, 1080, 1832, 1080).unwrap();
+        let c2 = comfort_screen_fov(view, 0.9, 1832, 1080, Some(narrow)).unwrap();
+        assert_eq!(c2, narrow);
+
+        // Bad input.
+        assert!(comfort_screen_fov(view, 0.8, 0, 1080, None).is_none());
+        assert!(comfort_screen_fov((0.0, 1.0), 0.8, 1920, 1080, None).is_none());
+        assert!(comfort_screen_fov((f32::NAN, 1.0), 0.8, 1920, 1080, None).is_none());
+    }
+
+    #[test]
+    fn hud_distance_keeps_the_angle_and_follow_slowly_converges() {
+        use crate::openxr::XrQuaternionf;
+        use crate::vr_d3d12::{clamp_hud_distance, hud_follow_step, hud_layer_quad_size, HUD_DISTANCE_M};
+        let ap = |a: f32, b: f32, e: f32| (a - b).abs() <= e;
+        // Same angular width at every distance: width / (2 d) == tan(hfov / 2).
+        for d in [1.0f32, 1.5, 2.5, 4.0] {
+            let (w, h) = hud_layer_quad_size(55.0, d, 3840, 2160);
+            assert!(ap(w / (2.0 * d), 27.5f32.to_radians().tan(), 1e-5));
+            assert!(ap(w / h, 3840.0 / 2160.0, 1e-4));
+        }
+        let (w1, _) = hud_layer_quad_size(55.0, 1.0, 3840, 2160);
+        let (w4, _) = hud_layer_quad_size(55.0, 4.0, 3840, 2160);
+        assert!(ap(w4, 4.0 * w1, 1e-4));
+        assert_eq!(clamp_hud_distance(f32::NAN), HUD_DISTANCE_M);
+        assert_eq!(clamp_hud_distance(100.0), 6.0);
+        assert_eq!(clamp_hud_distance(0.1), 0.75);
+
+        // Follow Slowly: a 60° yaw turn is followed, smoothly, and reached.
+        let yaw = |deg: f32| {
+            let h = (deg * 0.5).to_radians();
+            XrQuaternionf { x: 0.0, y: h.sin(), z: 0.0, w: h.cos() }
+        };
+        let target = yaw(60.0);
+        let mut q = yaw(0.0);
+        let angle = |q: XrQuaternionf| 2.0 * q.y.atan2(q.w).to_degrees();
+        let first = hud_follow_step(q, target, 0.12);
+        assert!(angle(first) > 0.0 && angle(first) < 15.0);
+        for _ in 0..60 {
+            let next = hud_follow_step(q, target, 0.12);
+            assert!(angle(next) >= angle(q) - 1e-3);
+            q = next;
+        }
+        assert!(ap(angle(q), 60.0, 0.5));
+        let n = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+        assert!(ap(n, 1.0, 1e-5));
+        // Short arc: the same rotation with a flipped sign is not a 360° detour.
+        let neg = XrQuaternionf { x: -target.x, y: -target.y, z: -target.z, w: -target.w };
+        let s = hud_follow_step(target, neg, 0.5);
+        assert!(ap((s.y * target.y + s.w * target.w).abs(), 1.0, 1e-5));
+        // Alpha 1 jumps; NaN alpha jumps.
+        assert_eq!(hud_follow_step(yaw(0.0), target, 1.0), target);
+        assert_eq!(hud_follow_step(yaw(0.0), target, f32::NAN), target);
     }
 }

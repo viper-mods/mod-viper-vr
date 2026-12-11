@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.3.17
+
+- **Comfort Screen: the whole picture on a smaller part of your view.** New menu row
+  **Comfort Screen** (Off / 90% / 80% / 70%, default Off). It fits the whole game picture,
+  aspect kept, into that share of your headset's view, centred, with black around it, like a
+  big screen in front of you. The picture's corners, and with them a HUD that is part of the
+  picture (LarpCity), come inside the comfortable view. Use it with **HUD Inset** (70% inset
+  plus an 80-90% Comfort Screen puts the minimap and the top-right corner well inside the
+  view). The picture no longer turns exactly 1:1 with your head, which some people find less
+  comfortable: start at 90%. With True Size the picture is only ever made smaller, never
+  larger. Both eyes get the same angles, so the 3D depth does not change.
+- **HUD Distance** (1.0 / 1.5 / 2.5 / 4.0 m, default 1.5 m as before): how far away the HUD
+  Layer (Darner) and the HUD Panels float. They keep the same size in your view (HUD Size),
+  only the depth your eyes focus on changes; the headset draws each eye's view of it, so the
+  stereo depth is right at every distance. Farther is easier on the eyes.
+- **HUD Placement: Follow Slowly.** The HUD follows your head a little behind it, so small
+  head movements no longer shake it; a real turn brings it along at once. Follow Head and
+  Fixed Ahead are unchanged.
+- Not done, on purpose: squeezing only the outer band of the picture (a non-uniform shrink)
+  would keep the centre 1:1 but bend the picture's edges as you turn your head, a known cause
+  of motion sickness, so it is not offered. On LarpCity the HUD cannot be moved on its own (it
+  is drawn into the finished picture), so Comfort Screen and HUD Inset are the way there.
+- Thanks to bobinson for the feedback.
+
 ## v0.3.16
 
 - **HUD Inset: the game's HUD comes in from the edges, on every runtime.** With True Size the

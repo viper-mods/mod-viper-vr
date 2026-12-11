@@ -756,11 +756,108 @@ pub const HUD_DISTANCE_M: f32 = 1.5;
 /// plane is premultiplied, so `XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT` stays off.
 pub const XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT: u64 = 0x0000_0002;
 
-/// Size (m) of the HUD layer quad at `HUD_DISTANCE_M`: `hud_hfov_deg` wide (the HUD Size
-/// setting), the HUD plane's aspect.
-pub fn hud_layer_quad_size(hud_hfov_deg: f32, plane_w: u32, plane_h: u32) -> (f32, f32) {
+/// HUD Distance range (metres). The HUD keeps its angular size (HUD Size) at every distance, so
+/// only the depth the eyes converge on changes; the runtime draws each eye's view of the quad,
+/// which gives the stereo disparity of that depth.
+pub const HUD_DISTANCE_MIN_M: f32 = 0.75;
+pub const HUD_DISTANCE_MAX_M: f32 = 6.0;
+
+/// `distance_m` limited to the HUD Distance range (`HUD_DISTANCE_M` when not a number).
+pub fn clamp_hud_distance(distance_m: f32) -> f32 {
+    if distance_m.is_finite() {
+        distance_m.clamp(HUD_DISTANCE_MIN_M, HUD_DISTANCE_MAX_M)
+    } else {
+        HUD_DISTANCE_M
+    }
+}
+
+/// Size (m) of the HUD layer quad at `distance_m`: `hud_hfov_deg` wide (the HUD Size setting),
+/// the HUD plane's aspect. The angle stays the same at any distance.
+pub fn hud_layer_quad_size(hud_hfov_deg: f32, distance_m: f32, plane_w: u32, plane_h: u32) -> (f32, f32) {
     let h = if hud_hfov_deg.is_finite() { hud_hfov_deg.clamp(30.0, 90.0) } else { HUD_SIZE_MEDIUM_DEG };
-    screen_quad_size(HUD_DISTANCE_M, h, plane_w as f32 / plane_h.max(1) as f32)
+    screen_quad_size(clamp_hud_distance(distance_m), h, plane_w as f32 / plane_h.max(1) as f32)
+}
+
+/// How much the Follow Slowly HUD turns toward the head each headset frame (`0..1`). At 72-90 Hz
+/// this is a time constant of about 0.1 s: small head jitter is smoothed out, a real turn brings
+/// the HUD along at once.
+pub const HUD_FOLLOW_ALPHA: f32 = 0.12;
+
+/// HUD Placement values for `set_hud_view`.
+pub const HUD_PLACE_FOLLOW: u32 = 0;
+pub const HUD_PLACE_FIXED: u32 = 1;
+pub const HUD_PLACE_LAGGED: u32 = 2;
+
+/// One Follow Slowly step: `prev` turned `alpha` of the way toward `target` (normalised lerp on
+/// the short arc). Falls back to `target` on a degenerate input.
+pub fn hud_follow_step(prev: XrQuaternionf, target: XrQuaternionf, alpha: f32) -> XrQuaternionf {
+    let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+    let dot = prev.x * target.x + prev.y * target.y + prev.z * target.z + prev.w * target.w;
+    let s = if dot < 0.0 { -1.0 } else { 1.0 };
+    let x = prev.x * s * (1.0 - a) + target.x * a;
+    let y = prev.y * s * (1.0 - a) + target.y * a;
+    let z = prev.z * s * (1.0 - a) + target.z * a;
+    let w = prev.w * s * (1.0 - a) + target.w * a;
+    let len = libm::sqrtf(x * x + y * y + z * z + w * w);
+    if !len.is_finite() || len < 1e-6 {
+        return target;
+    }
+    XrQuaternionf { x: x / len, y: y / len, z: z / len, w: w / len }
+}
+
+/// Comfort Screen sizes (fraction of the headset view the whole game picture is fitted into;
+/// `1.0` = off).
+pub const COMFORT_SCREEN_MIN: f32 = 0.5;
+
+/// The view both eyes share, as half-tangents straight ahead: `(horizontal, vertical)`. Each
+/// eye's FOV may be asymmetric (canted displays), so this takes the smaller side of each eye and
+/// the smaller of the two eyes, which keeps the picture centred and identical in both eyes (no
+/// false disparity).
+pub fn common_half_tangents(fovs: &[XrFovf]) -> Option<(f32, f32)> {
+    let mut hw = f32::INFINITY;
+    let mut hh = f32::INFINITY;
+    for f in fovs {
+        let w = libm_tan(-f.angle_left).min(libm_tan(f.angle_right));
+        let h = libm_tan(f.angle_up).min(libm_tan(-f.angle_down));
+        hw = hw.min(w);
+        hh = hh.min(h);
+    }
+    if fovs.is_empty() || !hw.is_finite() || !hh.is_finite() || hw < 0.05 || hh < 0.05 {
+        return None;
+    }
+    Some((hw, hh))
+}
+
+/// Comfort Screen: the layer FOV that shows the whole copied picture (`copy_w × copy_h`, its
+/// aspect kept) inside `scale` of the shared headset view (`view_half_tan`, from
+/// [`common_half_tangents`]), like a screen in front of you with black around it. Sizes are in
+/// tangent space, so `scale` is a fraction of the visible width/height, not of the angle.
+///
+/// `current` is the FOV the picture already has (True Size): Comfort Screen only ever makes the
+/// picture smaller, never larger than it was rendered. `None` on bad input.
+pub fn comfort_screen_fov(
+    view_half_tan: (f32, f32),
+    scale: f32,
+    copy_w: u32,
+    copy_h: u32,
+    current: Option<XrFovf>,
+) -> Option<XrFovf> {
+    let (vw, vh) = view_half_tan;
+    if copy_w == 0 || copy_h == 0 || !(vw.is_finite() && vh.is_finite()) || vw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    let s = if scale.is_finite() { scale.clamp(COMFORT_SCREEN_MIN, 1.0) } else { 1.0 };
+    let aspect = copy_w as f32 / copy_h as f32;
+    let (bw, bh) = (vw * s, vh * s);
+    let (w, h) = if bw / bh > aspect { (bh * aspect, bh) } else { (bw, bw / aspect) };
+    if let Some(c) = current {
+        let cw = libm_tan(-c.angle_left).max(libm_tan(c.angle_right));
+        if cw.is_finite() && cw > 0.0 && cw <= w {
+            return Some(c);
+        }
+    }
+    let (aw, ah) = (libm_atan(w), libm_atan(h));
+    Some(XrFovf { angle_left: -aw, angle_right: aw, angle_up: ah, angle_down: -ah })
 }
 
 /// What the HUD layer (the runtime's own HUD plane on its own layer) is doing.
@@ -1479,8 +1576,13 @@ mod imp {
     /// HUD in View: the HUD corners of the game picture as panels inside the comfortable view.
     static HUD_VIEW_ON: AtomicBool = AtomicBool::new(true);
     static HUD_HFOV_X100: AtomicU32 = AtomicU32::new(5500);
-    /// HUD placement: `false` = follows the head, `true` = fixed ahead (re-placed by Recenter).
-    static HUD_FIXED: AtomicBool = AtomicBool::new(false);
+    /// HUD placement: `HUD_PLACE_FOLLOW` (head-locked), `HUD_PLACE_FIXED` (fixed ahead,
+    /// re-placed by Recenter) or `HUD_PLACE_LAGGED` (follows the head slowly).
+    static HUD_PLACE: AtomicU32 = AtomicU32::new(HUD_PLACE_FOLLOW);
+    /// HUD Distance (metres x100).
+    static HUD_DIST_X100: AtomicU32 = AtomicU32::new(150);
+    /// Comfort Screen (percent of the headset view the whole picture fits in; 100 = off).
+    static COMFORT_PCT: AtomicU32 = AtomicU32::new(100);
     static HUD_REANCHOR: AtomicBool = AtomicBool::new(false);
     static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
     static REINIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -4071,7 +4173,8 @@ mod imp {
                 let game_vfov = (GAME_VFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
                 let true_size = TRUE_SIZE_ENABLED.load(Ordering::Relaxed)
                     && true_size_fov(game_vfov, src_h, 2, 2).is_some();
-                let regions = if true_size {
+                // Comfort Screen shows the whole picture, so it copies it like True Size does.
+                let regions = if true_size || comfort_scale().is_some() {
                     compute_true_size_copy_and_subimage(
                         src_w, src_h, eye.width, eye.height, eye_idx, conv_px,
                     )
@@ -4557,8 +4660,18 @@ mod imp {
                         for &(eye_idx, _) in &acquired[..acq_count] {
                             let _ = (self.pfn_release_image)(self.eyes[eye_idx].handle, &rel_info);
                             if copied {
-                                let fov = self.eyes[eye_idx]
-                                    .last_true_fov
+                                let rect = self.eyes[eye_idx].last_image_rect;
+                                let fov = comfort_scale()
+                                    .and_then(|s| {
+                                        comfort_screen_fov(
+                                            common_half_tangents(&[views[0].fov, views[1].fov])?,
+                                            s,
+                                            rect.extent.width.max(0) as u32,
+                                            rect.extent.height.max(0) as u32,
+                                            self.eyes[eye_idx].last_true_fov,
+                                        )
+                                    })
+                                    .or(self.eyes[eye_idx].last_true_fov)
                                     .unwrap_or(views[eye_idx].fov);
                                 self.frame_tracker.record_eye_rendered(
                                     eye_idx,
@@ -4762,11 +4875,22 @@ mod imp {
         /// the HUD layer and the HUD panels. `None` if no head pose is known yet.
         fn hud_space_and_base(&mut self, views: &[XrView; 2], reanchor: bool) -> Option<(u64, XrPosef)> {
             let head = center_eye_pose(&[views[0].pose, views[1].pose]);
-            if HUD_FIXED.load(Ordering::Relaxed) {
+            let place = HUD_PLACE.load(Ordering::Relaxed);
+            if place == HUD_PLACE_FIXED {
                 if reanchor || self.hud_anchor.is_none() {
                     self.hud_anchor = head.map(hud_anchor_pose);
                 }
                 self.hud_anchor.map(|a| (self.local_space, a))
+            } else if place == HUD_PLACE_LAGGED {
+                // At the head, turned part of the way toward where it looks each frame.
+                let h = head?;
+                let q = match self.hud_anchor.filter(|_| !reanchor) {
+                    Some(prev) => hud_follow_step(prev.orientation, h.orientation, HUD_FOLLOW_ALPHA),
+                    None => h.orientation,
+                };
+                let a = XrPosef { orientation: q, position: h.position };
+                self.hud_anchor = Some(a);
+                Some((self.local_space, a))
             } else {
                 self.hud_anchor = None;
                 if self.view_space != XR_NULL_HANDLE {
@@ -4785,7 +4909,8 @@ mod imp {
             let d = self.hud_layer_desc;
             let (space, base) = self.hud_space_and_base(views, reanchor)?;
             let hfov = (HUD_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
-            let (w, h) = hud_layer_quad_size(hfov, d.width, d.height);
+            let dist = hud_distance();
+            let (w, h) = hud_layer_quad_size(hfov, dist, d.width, d.height);
             Some(XrCompositionLayerQuad {
                 ty: XR_TYPE_COMPOSITION_LAYER_QUAD,
                 next: core::ptr::null(),
@@ -4800,7 +4925,7 @@ mod imp {
                     },
                     image_array_index: 0,
                 },
-                pose: hud_panel_pose(base, XrVector3f { x: 0.0, y: 0.0, z: -HUD_DISTANCE_M }),
+                pose: hud_panel_pose(base, XrVector3f { x: 0.0, y: 0.0, z: -dist }),
                 size: XrExtent2Df { width: w, height: h },
             })
         }
@@ -4818,7 +4943,7 @@ mod imp {
                 return out;
             };
             let hfov = (HUD_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
-            let Some(panels) = hud_panels(rect, hfov, HUD_DISTANCE_M) else {
+            let Some(panels) = hud_panels(rect, hfov, hud_distance()) else {
                 return out;
             };
             let Some((space, base)) = self.hud_space_and_base(views, reanchor) else {
@@ -5423,14 +5548,32 @@ mod imp {
 
     /// HUD in View on/off, the angle of the frame its panels are laid out on (horizontal
     /// degrees) and whether the panels stay fixed ahead (`true`) or follow the head.
-    pub fn set_hud_view(on: bool, hfov_deg: f32, fixed_ahead: bool) {
+    pub fn set_hud_view(on: bool, hfov_deg: f32, placement: u32, distance_m: f32) {
         let h = if hfov_deg.is_finite() { hfov_deg.clamp(30.0, 90.0) } else { HUD_SIZE_MEDIUM_DEG };
         HUD_HFOV_X100.store((h * 100.0 + 0.5) as u32, Ordering::Relaxed);
-        if fixed_ahead && !HUD_FIXED.load(Ordering::Relaxed) {
+        HUD_DIST_X100.store((clamp_hud_distance(distance_m) * 100.0 + 0.5) as u32, Ordering::Relaxed);
+        let placement = if placement > HUD_PLACE_LAGGED { HUD_PLACE_FOLLOW } else { placement };
+        if HUD_PLACE.swap(placement, Ordering::AcqRel) != placement {
             HUD_REANCHOR.store(true, Ordering::Release);
         }
-        HUD_FIXED.store(fixed_ahead, Ordering::Relaxed);
         HUD_VIEW_ON.store(on, Ordering::Release);
+    }
+
+    fn hud_distance() -> f32 {
+        clamp_hud_distance(HUD_DIST_X100.load(Ordering::Relaxed) as f32 * 0.01)
+    }
+
+    /// Comfort Screen: the whole picture fitted into `scale` (`0.5..1`) of the headset view;
+    /// `1.0` = off (the picture is mapped as before).
+    pub fn set_comfort_screen(scale: f32) {
+        let s = if scale.is_finite() { scale.clamp(COMFORT_SCREEN_MIN, 1.0) } else { 1.0 };
+        COMFORT_PCT.store((s * 100.0 + 0.5) as u32, Ordering::Relaxed);
+    }
+
+    /// The Comfort Screen scale, `None` when off.
+    fn comfort_scale() -> Option<f32> {
+        let p = COMFORT_PCT.load(Ordering::Relaxed);
+        (p < 100).then(|| p as f32 * 0.01)
     }
 
     /// HUD Layer: Auto (capture the runtime's HUD plane when it has one) or Off.
@@ -5667,7 +5810,9 @@ mod imp {
 
     pub fn reanchor_screen() {}
 
-    pub fn set_hud_view(_on: bool, _hfov_deg: f32, _fixed_ahead: bool) {}
+    pub fn set_hud_view(_on: bool, _hfov_deg: f32, _placement: u32, _distance_m: f32) {}
+
+    pub fn set_comfort_screen(_scale: f32) {}
 
     pub fn set_hud_layer(_auto: bool) {}
 
@@ -5712,7 +5857,7 @@ pub use imp::{
     aer_next_eye_right, has_fatal_xr_error, inject_external_look_pose, install_hooks,
     latest_pose_sample, poll_release_native_fp_key, reanchor_screen, request_reinit,
     reset_look_delta, set_active, set_anti_blur_mode, set_image_mapping,
-    set_hud_view, set_native_look, set_native_look_invert, set_screen_view, set_stereo_depth, shutdown, snapshot,
+    set_hud_view, set_comfort_screen, set_native_look, set_native_look_invert, set_screen_view, set_stereo_depth, shutdown, snapshot,
     tap_native_fp_key, set_hud_layer, hud_layer_status, start_hud_diagnose, hud_diagnose_running,
     stop_hud_diagnose,
 };
