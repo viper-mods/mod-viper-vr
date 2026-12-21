@@ -36,11 +36,15 @@ pub const STAGE_XR_SESSION_RUNNING: u32 = 1 << 5;
 
 // --- DXGI Format Constants -------------------------------------------------------------------------
 
+pub const DXGI_FORMAT_R16G16B16A16_TYPELESS: u32 = 9;
 pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+pub const DXGI_FORMAT_R10G10B10A2_TYPELESS: u32 = 23;
 pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
+pub const DXGI_FORMAT_R8G8B8A8_TYPELESS: u32 = 27;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+pub const DXGI_FORMAT_B8G8R8A8_TYPELESS: u32 = 90;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91;
 
 // --- D3D12 / DXGI ABI Structs (Windows x64) --------------------------------------------------------
@@ -539,6 +543,32 @@ pub fn compute_vr_copy_and_subimage(
     compute_vr_copy_and_subimage_for_eye(src_w, src_h, dst_w, dst_h, 0, 0)
 }
 
+/// Computes VRAM-optimal OpenXR eye swapchain dimensions given the runtime's recommended
+/// per-eye resolution (`rec_w × rec_h`) and the game's backbuffer resolution (`bb_w × bb_h`).
+///
+/// Because `CopyTextureRegion` performs a 1:1 pixel copy with zero upscaling, allocating an eye
+/// swapchain larger than the game's backbuffer wastes VRAM on permanently unused black margin
+/// pixels (e.g. Quest 3 VDXR Godlike 3072×3216 vs 1920×1080 backbuffer = 4.7× excess VRAM).
+pub fn compute_eye_swapchain_dims(rec_w: u32, rec_h: u32, bb_w: u32, bb_h: u32) -> (u32, u32) {
+    let base_w = if (64..=4096).contains(&rec_w) { rec_w } else { 1920 };
+    let base_h = if (64..=4096).contains(&rec_h) { rec_h } else { 1080 };
+    let mut w = if (64..=4096).contains(&bb_w) { base_w.min(bb_w) } else { base_w };
+    let mut h = if (64..=4096).contains(&bb_h) { base_h.min(bb_h) } else { base_h };
+    w = (w & !1).max(64);
+    h = (h & !1).max(64);
+    (w, h)
+}
+
+/// Returns `true` if `q` is a finite, non-zero OpenXR orientation quaternion (safe to submit in
+/// `XrCompositionLayerProjectionView.pose` without triggering `XR_ERROR_POSE_INVALID`).
+pub fn is_valid_xr_quaternion(q: XrQuaternionf) -> bool {
+    if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() || !q.w.is_finite() {
+        return false;
+    }
+    let len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    len_sq.is_finite() && len_sq > 1e-6
+}
+
 /// Like [`compute_vr_copy_and_subimage`], with an optional horizontal stereo convergence shift
 /// (`convergence_px > 0`): Left eye (`eye_idx == 0`) shifts the source crop left (`-shift`) and
 /// Right eye (`eye_idx == 1`) shifts it right (`+shift`) within the available horizontal margin.
@@ -550,23 +580,42 @@ pub fn compute_vr_copy_and_subimage_for_eye(
     eye_idx: usize,
     convergence_px: u32,
 ) -> Option<(CopyRegion, XrRect2Di)> {
+    compute_vr_copy_and_subimage_for_aspect(src_w, src_h, dst_w, dst_h, dst_w, dst_h, eye_idx, convergence_px)
+}
+
+/// Like [`compute_vr_copy_and_subimage_for_eye`], matching the target headset aspect ratio
+/// (`aspect_w / aspect_h`) independently of the allocated swapchain dimensions (`dst_w × dst_h`).
+/// This keeps Fill Headset framing identical when `dst_w × dst_h` is clamped to save VRAM.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_vr_copy_and_subimage_for_aspect(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    aspect_w: u32,
+    aspect_h: u32,
+    eye_idx: usize,
+    convergence_px: u32,
+) -> Option<(CopyRegion, XrRect2Di)> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return None;
     }
+    let aw = if aspect_w > 0 { aspect_w } else { dst_w };
+    let ah = if aspect_h > 0 { aspect_h } else { dst_h };
     let max_w = src_w.min(dst_w);
     let max_h = src_h.min(dst_h);
 
-    // Match the eye swapchain's aspect ratio (dst_w / dst_h) inside the source backbuffer
+    // Match the headset eye's aspect ratio (aw / ah) inside the source backbuffer
     // without exceeding either source or destination bounds.
-    let (mut copy_w, mut copy_h) = if (src_w as u64) * (dst_h as u64) > (dst_w as u64) * (src_h as u64) {
-        // Source is wider than eye (e.g. 16:9 desktop into ~1:1 VR eye): crop horizontally.
+    let (mut copy_w, mut copy_h) = if (max_w as u64) * (ah as u64) > (aw as u64) * (max_h as u64) {
+        // Available region is wider than eye aspect (e.g. 16:9 into ~1:1 VR eye): crop horizontally.
         let h = max_h;
-        let w = (((h as u64) * (dst_w as u64)) / (dst_h as u64)) as u32;
+        let w = (((h as u64) * (aw as u64)) / (ah as u64)) as u32;
         (w.clamp(1, max_w), h)
     } else {
-        // Source is taller or equal aspect: crop vertically.
+        // Available region is taller or equal aspect: crop vertically.
         let w = max_w;
-        let h = (((w as u64) * (dst_h as u64)) / (dst_w as u64)) as u32;
+        let h = (((w as u64) * (ah as u64)) / (aw as u64)) as u32;
         (w, h.clamp(1, max_h))
     };
 
@@ -986,16 +1035,24 @@ pub fn select_xr_swapchain_format(backbuffer_fmt: u32, supported: &[i64]) -> Opt
         return None;
     }
     let family_prefs: &[i64] = match backbuffer_fmt {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => &[
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => &[
             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB as i64,
             DXGI_FORMAT_R8G8B8A8_UNORM as i64,
         ],
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => &[
+        DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => &[
             DXGI_FORMAT_B8G8R8A8_UNORM_SRGB as i64,
             DXGI_FORMAT_B8G8R8A8_UNORM as i64,
         ],
-        DXGI_FORMAT_R10G10B10A2_UNORM => &[DXGI_FORMAT_R10G10B10A2_UNORM as i64],
-        DXGI_FORMAT_R16G16B16A16_FLOAT => &[DXGI_FORMAT_R16G16B16A16_FLOAT as i64],
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => {
+            &[DXGI_FORMAT_R10G10B10A2_UNORM as i64]
+        }
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            &[DXGI_FORMAT_R16G16B16A16_FLOAT as i64]
+        }
         other => {
             let exact = other as i64;
             if supported.contains(&exact) {
@@ -1031,13 +1088,21 @@ pub fn formats_copy_compatible(src_fmt: u32, dst_fmt: u32) -> bool {
     if src_fmt == dst_fmt {
         return true;
     }
-    matches!(
-        (src_fmt, dst_fmt),
-        (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-            | (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM)
-            | (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
-            | (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM)
-    )
+    let family = |f: u32| -> u8 {
+        match f {
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 1,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 2,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => 3,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => 4,
+            _ => 0,
+        }
+    };
+    let sf = family(src_fmt);
+    sf != 0 && sf == family(dst_fmt)
 }
 
 // --- Shared Telemetry & Pose Snapshot Types --------------------------------------------------------
@@ -1125,7 +1190,7 @@ mod imp {
         XrApplicationInfo, XrEventDataBuffer, XrEventDataSessionStateChanged,
         XrExtensionProperties, XrInstanceCreateInfo, XrInstanceProperties,
         XrReferenceSpaceCreateInfo, XrSessionBeginInfo, XrSessionCreateInfo, XrSystemGetInfo,
-        XrViewLocateInfo, XrViewState, EXT_D3D12_ENABLE, EXT_WIN32_QPC_TIME,
+        XrViewLocateInfo, XrViewState, EXT_D3D12_ENABLE, EXT_META_TOUCH_PLUS, EXT_WIN32_QPC_TIME,
         XR_ERROR_SESSION_RUNNING, XR_EVENT_UNAVAILABLE, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY,
         XR_NULL_HANDLE, XR_NULL_SYSTEM_ID, XR_REFERENCE_SPACE_TYPE_LOCAL,
         XR_REFERENCE_SPACE_TYPE_VIEW, XR_SESSION_STATE_EXITING,
@@ -1155,7 +1220,7 @@ mod imp {
         XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR,
         XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
         XR_TYPE_SYSTEM_GET_INFO, XR_TYPE_VIEW, XR_TYPE_VIEW_CONFIGURATION_VIEW,
-        XR_TYPE_VIEW_LOCATE_INFO, XR_TYPE_VIEW_STATE,
+        XR_TYPE_VIEW_LOCATE_INFO, XR_TYPE_VIEW_STATE, XR_VIEW_STATE_ORIENTATION_VALID_BIT,
     };
     use viper_rt::win32::{self, Handle, Hwnd, PAGE_READWRITE};
 
@@ -3203,8 +3268,15 @@ mod imp {
         /// refused it, then the panels are placed from the located head pose instead.
         view_space: u64,
         eyes: [EyeSwapchain; 2],
-        /// Screen View swapchain (backbuffer-sized) and the screen's anchored pose.
+        /// Recommended per-eye resolution reported by OpenXR (preserved for Fill Headset aspect
+        /// even when allocated eye swapchains are clamped to the game backbuffer to save VRAM).
+        rec_eye_w: u32,
+        rec_eye_h: u32,
+        /// Chosen OpenXR swapchain DXGI_FORMAT for eye & screen swapchains.
+        chosen_fmt: i64,
+        /// Screen View / HUD Panels swapchain (lazily allocated on first use to save VRAM).
         screen: Option<EyeSwapchain>,
+        screen_failed: bool,
         screen_pose: Option<XrPosef>,
         screen_was_on: bool,
         /// HUD in View: the picture rectangle last copied into the screen swapchain for the HUD
@@ -3224,6 +3296,9 @@ mod imp {
         frame_tracker: AerFrameTracker,
         session_state: i32,
         session_begun: bool,
+        begin_retry_cd: u32,
+        frame_err_cd: u32,
+        last_frame_err: i32,
         logged_first_frame: bool,
         logged_fmt_mismatch: bool,
         event_buf: Box<XrEventDataBuffer>,
@@ -3405,6 +3480,12 @@ mod imp {
         Lost,
     }
 
+    enum ScreenSubmitOutcome {
+        Submitted,
+        EndFrameFailed,
+        FallbackBeforeEndFrame,
+    }
+
     impl ActiveXrD3d12 {
         unsafe fn init(
             swapchain: *mut c_void,
@@ -3431,9 +3512,10 @@ mod imp {
                     .ok_or_else(|| (true, String::from("no_xrCreateInstance")))?,
             );
 
-            // Check extensions for XR_KHR_D3D12_enable + optional QPC time.
+            // Check extensions for XR_KHR_D3D12_enable + optional QPC time + Quest 3 Touch Plus.
             let mut has_d3d12 = true;
             let mut has_qpc_time = false;
+            let mut has_meta_touch_plus = false;
             if let Some(enum_ptr) = get_xr_proc(
                 gipa,
                 XR_NULL_HANDLE,
@@ -3470,6 +3552,8 @@ mod imp {
                                 has_d3d12 = true;
                             } else if name == "XR_KHR_win32_convert_performance_counter_time" {
                                 has_qpc_time = true;
+                            } else if name == "XR_META_touch_controller_plus" {
+                                has_meta_touch_plus = true;
                             }
                         }
                     }
@@ -3490,11 +3574,18 @@ mod imp {
             copy_cstr(&mut app_info.application_name, b"VIper VR");
             copy_cstr(&mut app_info.engine_name, b"VIper");
 
-            let exts_both = [EXT_D3D12_ENABLE.as_ptr(), EXT_WIN32_QPC_TIME.as_ptr()];
+            let mut exts_opt: Vec<*const u8> = Vec::with_capacity(3);
+            exts_opt.push(EXT_D3D12_ENABLE.as_ptr());
+            if has_qpc_time {
+                exts_opt.push(EXT_WIN32_QPC_TIME.as_ptr());
+            }
+            if has_meta_touch_plus {
+                exts_opt.push(EXT_META_TOUCH_PLUS.as_ptr());
+            }
             let exts_only = [EXT_D3D12_ENABLE.as_ptr()];
 
             let mut instance: u64 = XR_NULL_HANDLE;
-            let mut res = if has_qpc_time {
+            let mut res = if exts_opt.len() > 1 {
                 let ci = XrInstanceCreateInfo {
                     ty: XR_TYPE_INSTANCE_CREATE_INFO,
                     next: core::ptr::null(),
@@ -3508,8 +3599,8 @@ mod imp {
                     },
                     enabled_api_layer_count: 0,
                     enabled_api_layer_names: core::ptr::null(),
-                    enabled_extension_count: exts_both.len() as u32,
-                    enabled_extension_names: exts_both.as_ptr(),
+                    enabled_extension_count: exts_opt.len() as u32,
+                    enabled_extension_names: exts_opt.as_ptr(),
                 };
                 pfn_create_instance(&ci, &mut instance)
             } else {
@@ -3674,8 +3765,8 @@ mod imp {
                 &mut view_count,
                 core::ptr::null_mut(),
             );
-            let mut eye_w: u32 = 1920;
-            let mut eye_h: u32 = 1080;
+            let mut rec_eye_w: u32 = 1920;
+            let mut rec_eye_h: u32 = 1080;
             if view_count >= 2 && view_count <= 8 {
                 let mut cfg_views = vec![
                     XrViewConfigurationView {
@@ -3704,23 +3795,29 @@ mod imp {
                     let rw = cfg_views[0].recommended_image_rect_width;
                     let rh = cfg_views[0].recommended_image_rect_height;
                     if rw >= 64 && rw <= 4096 && rh >= 64 && rh <= 4096 {
-                        eye_w = rw;
-                        eye_h = rh;
+                        rec_eye_w = rw;
+                        rec_eye_h = rh;
                     }
                 }
             }
 
-            // 6. Query GTA VI's backbuffer format and match against OpenXR supported formats.
-            let bb_fmt = swapchain_get_desc1(swapchain)
-                .map(|d| d.format)
-                .or_else(|| {
-                    let bb = swapchain_get_buffer(swapchain, 0)?;
-                    let fmt = resource_get_desc(bb).format;
-                    com_release(bb);
-                    Some(fmt)
-                })
-                .unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM);
+            // 6. Query GTA VI's backbuffer size & format and match against OpenXR supported formats.
+            let sc_desc1 = swapchain_get_desc1(swapchain);
+            let (bb_w, bb_h, bb_fmt) = if let Some(d) = sc_desc1 {
+                (d.width, d.height, d.format)
+            } else if let Some(bb) = swapchain_get_buffer(swapchain, 0) {
+                let rd = resource_get_desc(bb);
+                com_release(bb);
+                (rd.width.min(u32::MAX as u64) as u32, rd.height, rd.format)
+            } else {
+                (0, 0, DXGI_FORMAT_R8G8B8A8_UNORM)
+            };
             BACKBUFFER_FMT.store(bb_fmt, Ordering::Release);
+
+            // Clamp allocated eye swapchain dimensions to the game's backbuffer (CopyTextureRegion
+            // is 1:1 with zero upscaling, so pixels beyond bb_w x bb_h are unused black margins
+            // that waste hundreds of MB of VRAM on Quest 3 Ultra/Godlike).
+            let (eye_w, eye_h) = compute_eye_swapchain_dims(rec_eye_w, rec_eye_h, bb_w, bb_h);
 
             let mut fmt_count: u32 = 0;
             let _ = pfn_enum_formats(session, 0, &mut fmt_count, core::ptr::null_mut());
@@ -3734,11 +3831,9 @@ mod imp {
                     fmts.as_mut_ptr(),
                 );
             }
-            let chosen_fmt = select_xr_swapchain_format(
-                bb_fmt,
-                &fmts[..(out_fmts as usize).min(fmts.len())],
-            )
-            .unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB as i64);
+            let supported_fmts = &fmts[..(out_fmts as usize).min(fmts.len())];
+            let chosen_fmt = select_xr_swapchain_format(bb_fmt, supported_fmts)
+                .unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB as i64);
             XR_SWAPCHAIN_FMT.store(chosen_fmt as i32, Ordering::Release);
 
             // 7. Create Left & Right eye XrSwapchains + enumerate ID3D12Resource* images.
@@ -3831,17 +3926,9 @@ mod imp {
                 }
             };
 
-            // 7b. Screen View swapchain sized like the backbuffer (optional: without it, Screen
-            //     View is unavailable and everything else works as before).
-            let screen = swapchain_get_desc1(swapchain)
-                .filter(|d| (64..=4096).contains(&d.width) && (64..=4096).contains(&d.height))
-                .and_then(|d| match create_swapchain(d.width & !1, d.height & !1) {
-                    Ok(sc) => Some(sc),
-                    Err(msg) => {
-                        viper::log!("viper-vr[d3d12]: Screen View unavailable ({msg})");
-                        None
-                    }
-                });
+            // 7b. Screen View swapchain is now allocated lazily on first use (saves 25-100+ MB VRAM
+            //     during normal play when Screen View and HUD Panels are not shown).
+            let screen: Option<EyeSwapchain> = None;
 
             // 8. Create our own D3D12 copy CommandAllocator + CommandList + Fence + Event.
             let Some(cmd_alloc) = device_create_command_allocator(device) else {
@@ -3911,17 +3998,41 @@ mod imp {
             STAGE_BITS.fetch_or(STAGE_SWAPCHAIN_OK, Ordering::Release);
             XR_STATE.store(XR_SESSION_STATE_IDLE, Ordering::Release);
 
+            let fmt_compat = formats_copy_compatible(bb_fmt, chosen_fmt as u32);
             viper::log!(
-                "viper-vr[d3d12]: XR_KHR_D3D12_enable session ready (runtime={}, vdxr={}, eye={}x{}, bb_fmt={}, xr_fmt={}, imgs={}/{})",
+                "viper-vr[d3d12]: XR_KHR_D3D12_enable session ready (runtime={}, vdxr={}, rec_eye={}x{}, alloc_eye={}x{}, bb={}x{}, bb_fmt={}, xr_fmt={}, compat={}, xr_fmts={:?}, imgs={}/{})",
                 runtime_name,
                 is_vdxr,
+                rec_eye_w,
+                rec_eye_h,
                 eye_w,
                 eye_h,
+                bb_w,
+                bb_h,
                 bb_fmt,
                 chosen_fmt,
+                fmt_compat,
+                supported_fmts,
                 left_eye.images.len(),
                 right_eye.images.len()
             );
+            if !fmt_compat {
+                viper::log!(
+                    "viper-vr[d3d12]: WARNING: backbuffer fmt {} is NOT CopyTextureRegion-compatible with OpenXR swapchain fmt {} (supported={:?}); headset will not receive frames until format matches!",
+                    bb_fmt,
+                    chosen_fmt,
+                    supported_fmts
+                );
+            } else if matches!(
+                (bb_fmt, chosen_fmt as u32),
+                (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM)
+                    | (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM)
+            ) {
+                viper::log!(
+                    "viper-vr[d3d12]: WARNING: OpenXR runtime did not offer _SRGB for bb_fmt={}; linear UNORM fallback may appear washed-out/hazy",
+                    bb_fmt
+                );
+            }
 
             let mut active = Self {
                 instance,
@@ -3932,7 +4043,11 @@ mod imp {
                 motion_failed: false,
                 view_space,
                 eyes: [left_eye, right_eye],
+                rec_eye_w,
+                rec_eye_h,
+                chosen_fmt,
                 screen,
+                screen_failed: false,
                 screen_pose: None,
                 screen_was_on: false,
                 hud_rect: None,
@@ -3942,10 +4057,13 @@ mod imp {
                 hud_layer_failed: false,
                 hud_layer_ready: false,
                 hud_layer_live: false,
-                xr_formats: fmts[..(out_fmts as usize).min(fmts.len())].to_vec(),
+                xr_formats: supported_fmts.to_vec(),
                 frame_tracker: AerFrameTracker::new(),
                 session_state: XR_SESSION_STATE_IDLE,
                 session_begun: false,
+                begin_retry_cd: 0,
+                frame_err_cd: 0,
+                last_frame_err: 0,
                 logged_first_frame: false,
                 logged_fmt_mismatch: false,
                 event_buf: Box::new(XrEventDataBuffer {
@@ -4155,9 +4273,16 @@ mod imp {
                     continue;
                 }
                 let conv_px = if use_stereo_convergence {
-                    if let Some((base_reg, _)) =
-                        compute_vr_copy_and_subimage(src_w, src_h, eye.width, eye.height)
-                    {
+                    if let Some((base_reg, _)) = compute_vr_copy_and_subimage_for_aspect(
+                        src_w,
+                        src_h,
+                        eye.width,
+                        eye.height,
+                        self.rec_eye_w,
+                        self.rec_eye_h,
+                        0,
+                        0,
+                    ) {
                         let copy_w = base_reg.src_box.right.saturating_sub(base_reg.src_box.left);
                         let max_margin = base_reg
                             .src_box
@@ -4179,8 +4304,15 @@ mod imp {
                         src_w, src_h, eye.width, eye.height, eye_idx, conv_px,
                     )
                 } else {
-                    compute_vr_copy_and_subimage_for_eye(
-                        src_w, src_h, eye.width, eye.height, eye_idx, conv_px,
+                    compute_vr_copy_and_subimage_for_aspect(
+                        src_w,
+                        src_h,
+                        eye.width,
+                        eye.height,
+                        self.rec_eye_w,
+                        self.rec_eye_h,
+                        eye_idx,
+                        conv_px,
                     )
                 };
                 let Some((region, sub_rect)) = regions else {
@@ -4376,17 +4508,94 @@ mod imp {
             }
         }
 
+        fn log_frame_err(&mut self, stage: &str, code: i32) {
+            if code != self.last_frame_err || self.frame_err_cd == 0 {
+                self.last_frame_err = code;
+                self.frame_err_cd = 300;
+                viper::log!(
+                    "viper-vr[d3d12]: {} failed (res={}, state={})",
+                    stage,
+                    code,
+                    xr_session_state_name(self.session_state)
+                );
+            }
+        }
+
+        /// Lazily allocates the Screen View / HUD Panels swapchain on first use (saves VRAM
+        /// during normal play when neither Screen View nor HUD Panels are active).
+        unsafe fn ensure_screen_swapchain(&mut self, swapchain: *mut c_void) -> bool {
+            if self.screen.is_some() {
+                return true;
+            }
+            if self.screen_failed {
+                return false;
+            }
+            let Some(d) = swapchain_get_desc1(swapchain)
+                .filter(|d| (64..=4096).contains(&d.width) && (64..=4096).contains(&d.height))
+            else {
+                return false;
+            };
+            let w = d.width & !1;
+            let h = d.height & !1;
+            match self.create_color_swapchain(w, h, self.chosen_fmt) {
+                Ok(sc) => {
+                    viper::log!(
+                        "viper-vr[d3d12]: lazy Screen View swapchain {}x{} fmt {} ({} images)",
+                        w,
+                        h,
+                        self.chosen_fmt,
+                        sc.images.len()
+                    );
+                    self.screen = Some(sc);
+                    true
+                }
+                Err(msg) => {
+                    self.screen_failed = true;
+                    viper::log!("viper-vr[d3d12]: Screen View unavailable ({msg})");
+                    false
+                }
+            }
+        }
+
         unsafe fn submit_frame(
             &mut self,
             swapchain: *mut c_void,
             queue: *mut c_void,
             aer_mode: bool,
         ) -> FrameResult {
+            if self.frame_err_cd > 0 {
+                self.frame_err_cd -= 1;
+            }
             if !self.drain_events() {
                 return FrameResult::Lost;
             }
             if !self.session_begun {
-                return FrameResult::Idle;
+                // Retry xrBeginSession if session is READY and the initial attempt failed (e.g.
+                // headset waking up on Meta Quest Link / SteamVR).
+                if self.session_state == XR_SESSION_STATE_READY {
+                    if self.begin_retry_cd == 0 {
+                        self.begin_retry_cd = 60;
+                        let bi = XrSessionBeginInfo {
+                            ty: XR_TYPE_SESSION_BEGIN_INFO,
+                            next: core::ptr::null(),
+                            primary_view_configuration_type:
+                                XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                        };
+                        let br = (self.pfn_begin_session)(self.session, &bi);
+                        if br >= 0 || br == XR_ERROR_SESSION_RUNNING {
+                            self.session_begun = true;
+                            STAGE_BITS.fetch_or(STAGE_XR_SESSION_RUNNING, Ordering::Release);
+                            viper::log!("viper-vr[d3d12]: xrBeginSession(PRIMARY_STEREO) retry ok");
+                        } else {
+                            self.log_frame_err("xrBeginSession", br);
+                        }
+                    } else {
+                        self.begin_retry_cd -= 1;
+                    }
+                }
+                if !self.session_begun {
+                    return FrameResult::Idle;
+                }
             }
             if !matches!(
                 self.session_state,
@@ -4410,7 +4619,9 @@ mod imp {
                 predicted_display_period: 0,
                 should_render: 0,
             };
-            if (self.pfn_wait_frame)(self.session, &wait_info, &mut frame_state) < 0 {
+            let wait_res = (self.pfn_wait_frame)(self.session, &wait_info, &mut frame_state);
+            if wait_res < 0 {
+                self.log_frame_err("xrWaitFrame", wait_res);
                 return FrameResult::Idle;
             }
 
@@ -4419,7 +4630,9 @@ mod imp {
                 ty: XR_TYPE_FRAME_BEGIN_INFO,
                 next: core::ptr::null(),
             };
-            if (self.pfn_begin_frame)(self.session, &begin_info) < 0 {
+            let begin_res = (self.pfn_begin_frame)(self.session, &begin_info);
+            if begin_res < 0 {
+                self.log_frame_err("xrBeginFrame", begin_res);
                 return FrameResult::Idle;
             }
 
@@ -4454,6 +4667,9 @@ mod imp {
                 &mut view_count,
                 views.as_mut_ptr(),
             );
+            if loc_res < 0 {
+                self.log_frame_err("xrLocateViews", loc_res);
+            }
 
             if loc_res >= 0 && view_count >= 1 {
                 let n = (view_count as usize).min(2);
@@ -4485,7 +4701,8 @@ mod imp {
             self.sample_motion(&frame_state, loc_res >= 0 && view_count >= 1, &views[..(view_count as usize).min(2)]);
 
             // 3b. Screen View: the whole game picture on a flat screen (menus, map, HUD).
-            let screen_on = SCREEN_VIEW_ON.load(Ordering::Acquire) && self.screen.is_some();
+            let screen_wanted = SCREEN_VIEW_ON.load(Ordering::Acquire);
+            let screen_on = screen_wanted && self.ensure_screen_swapchain(swapchain);
             if screen_on && frame_state.should_render != 0 && loc_res >= 0 && view_count >= 1 {
                 let reanchor = SCREEN_REANCHOR.swap(false, Ordering::AcqRel);
                 if !self.screen_was_on || reanchor || self.screen_pose.is_none() {
@@ -4497,17 +4714,25 @@ mod imp {
                 }
                 self.screen_was_on = true;
                 if let Some(pose) = self.screen_pose {
-                    if self.submit_screen(swapchain, queue, &frame_state, pose) {
-                        return FrameResult::Submitted;
+                    match self.submit_screen(swapchain, queue, &frame_state, pose) {
+                        ScreenSubmitOutcome::Submitted => return FrameResult::Submitted,
+                        ScreenSubmitOutcome::EndFrameFailed => return FrameResult::Idle,
+                        ScreenSubmitOutcome::FallbackBeforeEndFrame => {}
                     }
                 }
-            } else if !screen_on {
+            } else if !screen_wanted {
                 self.screen_was_on = false;
             }
 
-            // 4. Render / submit swapchains if runtime wants a frame and we have 2 stereo views.
+            // 4. Render / submit swapchains if runtime wants a frame and we have 2 valid stereo views.
+            let views_pose_valid = loc_res >= 0
+                && view_count == 2
+                && (view_state.view_state_flags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0
+                && is_valid_xr_quaternion(views[0].pose.orientation)
+                && is_valid_xr_quaternion(views[1].pose.orientation);
             let mut submitted_layer = false;
-            if frame_state.should_render != 0 && loc_res >= 0 && view_count == 2 {
+            let mut frame_ended = false;
+            if frame_state.should_render != 0 && views_pose_valid {
                 let configured_mode =
                     AntiBlurRenderMode::from_u8(ANTI_BLUR_MODE.load(Ordering::Relaxed) as u8);
                 let effective_mode = if !aer_mode {
@@ -4561,13 +4786,18 @@ mod imp {
                         for &eye_idx in eye_indices {
                             let sc = self.eyes[eye_idx].handle;
                             let mut img_idx: u32 = 0;
-                            if (self.pfn_acquire_image)(sc, &acq_info, &mut img_idx) >= 0 {
-                                if (self.pfn_wait_image)(sc, &wait_img_info) >= 0 {
+                            let ar = (self.pfn_acquire_image)(sc, &acq_info, &mut img_idx);
+                            if ar >= 0 {
+                                let wr = (self.pfn_wait_image)(sc, &wait_img_info);
+                                if wr >= 0 {
                                     acquired[acq_count] = (eye_idx, img_idx);
                                     acq_count += 1;
                                 } else {
+                                    self.log_frame_err("xrWaitSwapchainImage", wr);
                                     let _ = (self.pfn_release_image)(sc, &rel_info);
                                 }
+                            } else {
+                                self.log_frame_err("xrAcquireSwapchainImage", ar);
                             }
                         }
 
@@ -4602,10 +4832,14 @@ mod imp {
                         let panels_allowed = !(hud_layer_path_active() && !self.hud_layer_failed)
                             && layer_planes.is_none();
 
-                        // HUD in View: borrow the Screen View swapchain (unused while the
-                        // screen is down) for a copy of the whole picture.
+                        // HUD in View: borrow the Screen View swapchain (lazily allocated on first
+                        // use) for a copy of the whole picture.
                         let mut hud_img: Option<(u64, *mut c_void, u32, u32)> = None;
-                        if HUD_VIEW_ON.load(Ordering::Acquire) && panels_allowed && acq_count > 0 {
+                        if HUD_VIEW_ON.load(Ordering::Acquire)
+                            && panels_allowed
+                            && acq_count > 0
+                            && self.ensure_screen_swapchain(swapchain)
+                        {
                             if let Some(sc) = self.screen.as_ref() {
                                 let (h, w, ht) = (sc.handle, sc.width, sc.height);
                                 let mut idx: u32 = 0;
@@ -4739,6 +4973,7 @@ mod imp {
                         layers: layer_ptrs.as_ptr(),
                     };
                     let end_res = (self.pfn_end_frame)(self.session, &end_info);
+                    frame_ended = true;
                     if end_res >= 0 {
                         submitted_layer = true;
                         if !self.logged_first_frame {
@@ -4751,11 +4986,13 @@ mod imp {
                                 depth_scale
                             );
                         }
+                    } else {
+                        self.log_frame_err("xrEndFrame(proj)", end_res);
                     }
                 }
             }
 
-            if !submitted_layer {
+            if !frame_ended {
                 let end_info = XrFrameEndInfo {
                     ty: XR_TYPE_FRAME_END_INFO,
                     next: core::ptr::null(),
@@ -4764,7 +5001,13 @@ mod imp {
                     layer_count: 0,
                     layers: core::ptr::null(),
                 };
-                let _ = (self.pfn_end_frame)(self.session, &end_info);
+                let er = (self.pfn_end_frame)(self.session, &end_info);
+                if er < 0 {
+                    self.log_frame_err("xrEndFrame(empty)", er);
+                }
+            }
+
+            if !submitted_layer {
                 return FrameResult::Idle;
             }
 
@@ -4977,9 +5220,9 @@ mod imp {
             queue: *mut c_void,
             frame_state: &XrFrameState,
             pose: XrPosef,
-        ) -> bool {
+        ) -> ScreenSubmitOutcome {
             let Some(screen) = self.screen.as_ref() else {
-                return false;
+                return ScreenSubmitOutcome::FallbackBeforeEndFrame;
             };
             let (sc_handle, sc_w, sc_h) = (screen.handle, screen.width, screen.height);
             let acq_info = XrSwapchainImageAcquireInfo {
@@ -4997,17 +5240,17 @@ mod imp {
             };
             let bb_idx = swapchain3_current_backbuffer_index(swapchain);
             let Some(backbuffer) = swapchain_get_buffer(swapchain, bb_idx) else {
-                return false;
+                return ScreenSubmitOutcome::FallbackBeforeEndFrame;
             };
             let mut img_idx: u32 = 0;
             if (self.pfn_acquire_image)(sc_handle, &acq_info, &mut img_idx) < 0 {
                 com_release(backbuffer);
-                return false;
+                return ScreenSubmitOutcome::FallbackBeforeEndFrame;
             }
             if (self.pfn_wait_image)(sc_handle, &wait_img_info) < 0 {
                 let _ = (self.pfn_release_image)(sc_handle, &rel_info);
                 com_release(backbuffer);
-                return false;
+                return ScreenSubmitOutcome::FallbackBeforeEndFrame;
             }
             let dst_tex = self
                 .screen
@@ -5022,7 +5265,7 @@ mod imp {
             let _ = (self.pfn_release_image)(sc_handle, &rel_info);
             com_release(backbuffer);
             let Some(rect) = copied else {
-                return false;
+                return ScreenSubmitOutcome::FallbackBeforeEndFrame;
             };
 
             let hfov = (SCREEN_HFOV_X100.load(Ordering::Relaxed) as f32) * 0.01;
@@ -5052,7 +5295,13 @@ mod imp {
                 layer_count: 1,
                 layers: layer_ptrs.as_ptr(),
             };
-            (self.pfn_end_frame)(self.session, &end_info) >= 0
+            let er = (self.pfn_end_frame)(self.session, &end_info);
+            if er >= 0 {
+                ScreenSubmitOutcome::Submitted
+            } else {
+                self.log_frame_err("xrEndFrame(screen)", er);
+                ScreenSubmitOutcome::EndFrameFailed
+            }
         }
 
         /// Copies as much of the backbuffer as fits (centered) into `dst_tex` (`dst_w × dst_h`)

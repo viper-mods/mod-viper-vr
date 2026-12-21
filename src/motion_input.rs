@@ -583,6 +583,19 @@ mod imp {
                 return fail(alloc::format!("xrSuggestInteractionProfileBindings ({r})"));
             }
 
+            // Quest 3 Meta Touch Plus native interaction profile (best-effort; requires
+            // XR_META_touch_controller_plus or OpenXR 1.1; Oculus Touch above remains fallback).
+            if let Ok(plus_profile) = path("/interaction_profiles/meta/touch_controller_plus") {
+                let sb_plus = XrInteractionProfileSuggestedBinding {
+                    ty: XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
+                    next: core::ptr::null(),
+                    interaction_profile: plus_profile,
+                    count_suggested_bindings: binds.len() as u32,
+                    suggested_bindings: binds.as_ptr(),
+                };
+                let _ = (f.suggest)(instance, &sb_plus);
+            }
+
             let ai = XrSessionActionSetsAttachInfo {
                 ty: XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO,
                 next: core::ptr::null(),

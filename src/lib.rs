@@ -2010,6 +2010,9 @@ fn set_vr_enabled(g: &Game<'_>, shared: &Shared, on: bool) -> Result<()> {
         let (cam_mode, auto_fp) = {
             let mut st = shared.borrow_mut();
             st.openxr.reset_backoff();
+            if vr_d3d12::has_fatal_xr_error() || vr_d3d12::snapshot().frames_submitted == 0 {
+                vr_d3d12::request_reinit();
+            }
             sync_trackers(&mut st, now_ms);
             st.paused_reason = PauseReason::None;
             st.native_fp.reset();
@@ -5007,5 +5010,72 @@ mod tests {
         // Alpha 1 jumps; NaN alpha jumps.
         assert_eq!(hud_follow_step(yaw(0.0), target, 1.0), target);
         assert_eq!(hud_follow_step(yaw(0.0), target, f32::NAN), target);
+    }
+
+    #[test]
+    fn quest3_eye_swapchain_dims_and_aspect_clamping() {
+        use crate::vr_d3d12::{
+            compute_eye_swapchain_dims, compute_vr_copy_and_subimage_for_aspect,
+            compute_vr_copy_and_subimage_for_eye,
+        };
+        // Quest 3 VDXR Godlike (3072x3216) with 1080p backbuffer: clamps to 1920x1080 (4.7x less VRAM).
+        assert_eq!(compute_eye_swapchain_dims(3072, 3216, 1920, 1080), (1920, 1080));
+        // Quest 3 Ultra (2688x2784) with 1440p backbuffer: clamps to 2560x1440.
+        assert_eq!(compute_eye_swapchain_dims(2688, 2784, 2560, 1440), (2560, 1440));
+        // Unknown backbuffer falls back to recommended dims (even-aligned).
+        assert_eq!(compute_eye_swapchain_dims(2688, 2784, 0, 0), (2688, 2784));
+        // Smaller recommended dims are preserved.
+        assert_eq!(compute_eye_swapchain_dims(1440, 1584, 2560, 1440), (1440, 1440));
+
+        // Fill Headset aspect ratio preserved even when swapchain is clamped to 1920x1080!
+        let (reg_clamped, rect_clamped) =
+            compute_vr_copy_and_subimage_for_aspect(1920, 1080, 1920, 1080, 3072, 3216, 0, 0)
+                .unwrap();
+        let (reg_full, rect_full) =
+            compute_vr_copy_and_subimage_for_eye(1920, 1080, 3072, 3216, 0, 0).unwrap();
+        assert_eq!(reg_clamped.src_box, reg_full.src_box);
+        assert_eq!(rect_clamped.extent, rect_full.extent);
+    }
+
+    #[test]
+    fn quest3_typeless_formats_and_quaternion_validation() {
+        use crate::openxr::{build_meta_link_fallback_candidates, XrQuaternionf};
+        use crate::vr_d3d12::{
+            formats_copy_compatible, is_valid_xr_quaternion, select_xr_swapchain_format,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        };
+        assert!(formats_copy_compatible(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        ));
+        assert!(formats_copy_compatible(
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        ));
+        assert!(formats_copy_compatible(
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        ));
+        assert!(!formats_copy_compatible(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        ));
+        assert_eq!(
+            select_xr_swapchain_format(
+                DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                &[DXGI_FORMAT_R8G8B8A8_UNORM_SRGB as i64]
+            ),
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB as i64)
+        );
+        assert!(is_valid_xr_quaternion(XrQuaternionf::IDENTITY));
+        assert!(!is_valid_xr_quaternion(XrQuaternionf { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }));
+        assert!(!is_valid_xr_quaternion(XrQuaternionf { x: f32::NAN, y: 0.0, z: 0.0, w: 1.0 }));
+
+        let meta = build_meta_link_fallback_candidates(Some(r"C:\Program Files"), None);
+        assert!(meta
+            .iter()
+            .any(|(_, p)| p.ends_with(r"Oculus\Support\oculus-runtime\oculus_openxr_64.json")));
     }
 }

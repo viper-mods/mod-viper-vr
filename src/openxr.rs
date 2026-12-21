@@ -722,6 +722,56 @@ pub fn build_vdxr_fallback_candidates(
     out
 }
 
+/// Builds deduplicated Meta Quest Link (Oculus PC OpenXR) fallback probe paths from optional
+/// `%ProgramFiles%` and `%ProgramFiles(x86)%` environment values plus standard default roots.
+pub fn build_meta_link_fallback_candidates(
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+) -> Vec<(RuntimeCandidateKind, String)> {
+    const META_ENTRIES: &[(RuntimeCandidateKind, &str)] = &[
+        (
+            RuntimeCandidateKind::ManifestJson,
+            "Oculus\\Support\\oculus-runtime\\oculus_openxr_64.json",
+        ),
+        (
+            RuntimeCandidateKind::ManifestJson,
+            "Meta Horizon\\Support\\oculus-runtime\\oculus_openxr_64.json",
+        ),
+    ];
+
+    let mut roots: Vec<String> = Vec::new();
+    let mut push_root = |raw: &str| {
+        let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            return;
+        }
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(trimmed)) {
+            roots.push(String::from(trimmed));
+        }
+    };
+
+    if let Some(pf) = program_files {
+        push_root(pf);
+    }
+    push_root(r"C:\Program Files");
+    if let Some(pf86) = program_files_x86 {
+        push_root(pf86);
+    }
+    push_root(r"C:\Program Files (x86)");
+
+    let mut out = Vec::with_capacity(roots.len() * META_ENTRIES.len());
+    for root in &roots {
+        for &(kind, suffix) in META_ENTRIES {
+            let mut p = String::with_capacity(root.len() + 1 + suffix.len());
+            p.push_str(root);
+            p.push('\\');
+            p.push_str(suffix);
+            out.push((kind, p));
+        }
+    }
+    out
+}
+
 /// Returns `true` if the runtime name or manifest path identifies Virtual Desktop's VDXR runtime.
 pub fn is_vdxr_name(s: &str) -> bool {
     contains_ascii_ignore_case(s, "vdxr") || contains_ascii_ignore_case(s, "virtual desktop") || contains_ascii_ignore_case(s, "virtualdesktop")
@@ -1229,6 +1279,7 @@ pub(crate) mod win_xr {
     pub const EXT_MND_HEADLESS: &[u8] = b"XR_MND_headless\0";
     pub const EXT_D3D12_ENABLE: &[u8] = b"XR_KHR_D3D12_enable\0";
     pub const EXT_WIN32_QPC_TIME: &[u8] = b"XR_KHR_win32_convert_performance_counter_time\0";
+    pub const EXT_META_TOUCH_PLUS: &[u8] = b"XR_META_touch_controller_plus\0";
 
     // --- OpenXR 1.0 structs ---
 
@@ -1933,6 +1984,9 @@ pub(crate) mod win_xr {
         for (kind, path) in build_vdxr_fallback_candidates(pf.as_deref(), pf86.as_deref()) {
             push_candidate("vdxr-fallback", kind, path);
         }
+        for (kind, path) in build_meta_link_fallback_candidates(pf.as_deref(), pf86.as_deref()) {
+            push_candidate("meta-link-fallback", kind, path);
+        }
 
         // Track the most specific failure observed (priority: higher = more informative).
         let mut best_err: Option<(u8, String)> = None;
@@ -1956,7 +2010,7 @@ pub(crate) mod win_xr {
                                     path
                                 );
                             }
-                            if *src != "vdxr-fallback" {
+                            if *src != "vdxr-fallback" && *src != "meta-link-fallback" {
                                 record_err(2, format!("json_err(read={e})"));
                             }
                             continue;
